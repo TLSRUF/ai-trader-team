@@ -71,6 +71,16 @@ Opening this repository in Claude Code makes the `/screen`, `/trade-team`, `/pos
 
 **Recommended flow**: filter candidates with `/screen` → deep-dive the ones that passed with `/trade-team` to decide on entry → after entry, periodically check for thesis drift with `/position-review` and track real-time P&L with `/portfolio` → after exit, review with `/post-mortem`. Open positions and watchlist tickers are kept as ledgers in `reports/positions.md` and `reports/watchlist.md` respectively, and are automatically read back in on the next run.
 
+### Using the tools from other MCP clients
+
+The calculation and lookup tools in `tools/` (position sizing, Kelly, R-multiples, portfolio heat, quote lookup, etc.) are also exposed as a read-only MCP server (`tools/mcp_server.py`), so MCP clients such as Cursor, Codex, and Claude Desktop can use the same deterministic calculations. It is built on the standard library only and has no order-execution or file-writing capability.
+
+```bash
+claude mcp add ai-trader-team -- python /absolute/path/to/ai-trader-team/tools/mcp_server.py
+```
+
+See [tools/README.md](tools/README.md#mcp-서버-mcp_serverpy) (Korean) for settings for other clients and the list of exposed tools. The server opens up the Tool layer only — workflows such as the 4-perspective `/trade-team` still require Claude Code.
+
 ## Backtesting (`tools/backtest.py`)
 
 Separate from the 4-agent qualitative judgment (the skills above), this tool validates a mechanical trend-following strategy — built purely from the deterministic rules this project already has — against historical data. **It does not reproduce an LLM's qualitative judgment** — the news and context available at each point in time can't be replayed. Instead, it's used to check how robust an approximate strategy ("SMA breakout + fixed % stop + fixed R:R target") is across asset classes and time periods.
@@ -109,6 +119,12 @@ results and do not guarantee future returns.
 Even in the 2022 bear market, the strategy's drawdown was about half the index's, and it clearly
 outperforms the S&P 500 in each of the other three years. See `reports/2026-08-26-performance-vs-sp500.md`
 for full methodology, data sources, and limitations.
+
+**We also tested whether these results could be luck** (`reports/2026-12-18-backtest-significance.md`,
+written in Korean). The 2023–2025 profits are not explained by chance even if the parameters were
+picked from thousands of combinations. But 2022 — the one year not used for tuning — only shows
+"lost less than the index"; there is no statistical evidence of a positive expectancy per trade, so
+the claim that the strategy works in bear markets is weakly supported.
 
 ## Sample output
 

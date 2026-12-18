@@ -20,6 +20,8 @@
 | [`cli_utils.py`](cli_utils.py) | Windows 콘솔 UTF-8 인코딩 강제 등, 모든 CLI 스크립트가 공유하는 최소 유틸 (`trading_rigor.py`·`market_data.py`·`portfolio_dashboard.py`·`backtest.py`가 공유) |
 | [`portfolio_dashboard.py`](portfolio_dashboard.py) | 보유 포지션 전체의 실시간 시세·미실현 손익·포트폴리오 히트를 한 번에 계산 (`market_data.py` + `trading_rigor.py` 조합, 순수 집계라 LLM 판단 없음) |
 | [`backtest.py`](backtest.py) | 기계적 추세추종 전략(SMA 상향 돌파 진입 + 고정% 손절 + 고정 R:R 목표가)을 과거 데이터로 시뮬레이션. **주의**: AI Trader Team의 4-agent 정성적 판단을 재현하지 않는다 — 아래 설명 참고 |
+| [`backtest_stats.py`](backtest_stats.py) | 백테스트 성과가 "우연이 아닌가"를 따지는 통계 모듈 — 거래 단위 Sharpe, Probabilistic·Deflated Sharpe Ratio(여러 조합 중 최고를 고른 효과 보정), 최소 거래 수. 표준 라이브러리만 사용하며 `backtest.py`가 결과의 `significance`로 자동 호출한다 — 아래 "성과의 통계적 유의성" 참고 |
+| [`mcp_server.py`](mcp_server.py) | 위 계산·조회 도구를 읽기 전용 MCP 서버(stdio)로 노출해 Cursor·Codex·Claude Desktop 같은 클라이언트에서도 쓰게 한다. 표준 라이브러리만 사용, 새 계산 로직 없음 — 아래 "MCP 서버" 절 참고 |
 
 ```bash
 python tools/market_data.py quote --ticker AAPL
@@ -62,6 +64,13 @@ python tools/backtest.py run --ticker AAPL --start 2024-01-01 --end 2025-01-01
 python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
     --start 2024-01-01 --end 2025-01-01 --friction-pct 0.1
 
+# 파라미터를 여러 조합 탐색해서 골랐다면 시도한 수를 알려 주세요 (다중검정 보정, 아래 참고)
+python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
+    --start 2024-01-01 --end 2025-01-01 --friction-pct 0.1 --n-trials 100
+
+# 거래별 R-멀티플만으로 유의성 판정
+python tools/backtest_stats.py assess --r-multiples '[3, -1, -1, 2.5, -1, 3, -1, -1, 2, 1.5]' --n-trials 16
+
 # 동시 보유 포지션 자본 제약 (포트폴리오 히트 한도)
 python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
     --start 2024-01-01 --end 2025-01-01 --max-heat-pct 6
@@ -78,4 +87,79 @@ python tools/backtest.py walk-forward --tickers '["AAPL", "MSFT", "NVDA"]' \
 
 `walk-forward` 서브커맨드는 전체 기간에 파라미터를 맞춘 뒤 같은 기간으로 검증하는 과최적화(hindsight)를 피하기 위한 롤링 검증입니다. `--window-months`(in-sample, 기본 12) 구간에서 파라미터 그리드서치로 `total_return_pct`가 가장 높은 조합을 고르고, 그 파라미터를 한 번도 보지 않은 다음 `--step-months`(out-of-sample·롤링 스텝, 기본 6) 구간에 그대로 적용한 뒤 한 스텝씩 밀어가며 반복합니다. 기본 탐색 그리드(16개 조합, `sma_window` 10/20 × `stop_pct` 3/5 × `target_r` 2/3 × `max_hold_days` 60/120)는 `--param-grid`로 JSON 배열을 직접 넘겨 자산군별로 바꿀 수 있습니다(각 원소는 `sma_window`/`stop_pct`/`target_r_multiple`/`max_hold_days` 키를 정확히 가진 객체). 크립토 등 다른 자산군에 그대로 적용했을 때의 실제 검증 사례는 `reports/2026-08-23-backtest-crypto-extension.md`를 참고하세요 — 같은 전략이 자산군을 넘어 일반화되지 않는다는 결론입니다.
 
+**성과의 통계적 유의성** — `run`의 출력에는 `significance` 블록이 붙고, `walk-forward`에는 윈도우별 `in_sample_selection_check`와 전체 out-of-sample의 `significance`가 붙습니다(기존 출력 키는 그대로이고 키만 추가됩니다). 총수익률이 높아도 "여러 조합 중 운 좋은 것을 골랐다"로 설명될 수 있어서, 거래별 R-멀티플로 다음을 계산합니다.
+
+- **Probabilistic Sharpe Ratio(PSR)** — 진짜 Sharpe가 0보다 클 확률. 표본 크기와 수익 분포의 왜도·첨도(손실이 가끔 크게 나는 정도)를 반영합니다.
+- **Deflated Sharpe Ratio(DSR)** — `n_trials`개를 시도해 최고를 골랐다면 엣지가 없어도 나올 법한 Sharpe(기대 최대 Sharpe)를 넘는지 따진 확률. `--n-trials`(MCP는 `n_trials`)에 이 파라미터를 고르기까지 **탐색한 조합 수**를 넘기세요. 기본 1은 "파라미터를 이 데이터를 보기 전에 정했다"는 가정이라, 튜닝했다면 그대로 두면 결과가 낙관적입니다.
+- **종합 판정** — `no_evidence`(우연과 구분되지 않음) / `promising`(가능성은 있으나 불충분: 확률 80~95% 또는 거래 30건 미만) / `significant`(95% 이상). 거래가 5건 미만이거나 모든 R이 같으면 `insufficient_data`로 계산하지 않습니다.
+
+해석할 때 알아둘 점: ① 거래 단위 Sharpe는 연환산 Sharpe와 **비교할 수 없습니다**. ② 거래들이 서로 독립이라고 가정하므로, 같은 시기에 여러 종목이 함께 움직인 결과에는 확률이 낙관적입니다. ③ `n_trials`는 시행이 서로 독립이라는 근사라 파라미터 변형처럼 상관된 시행에는 보수적이고, DSR은 원래 엄격한 기준이라 탈락이 "엣지 없음"의 증명은 아닙니다. ④ `walk-forward`의 `in_sample_selection_check`는 그리드 전체의 Sharpe 산포로 구한 진단일 뿐 out-of-sample 성과의 예측치가 아닙니다. 실제 적용 결과와 한계는 `reports/2026-12-18-backtest-significance.md`를 참고하세요.
+
 > ⚠️ **`backtest.py`는 AI Trader Team의 4-agent 정성적 판단(`agents/*.md`)을 재현하지 않습니다.** 그 판단은 매번 LLM이 웹검색으로 그 시점의 최신 데이터를 확인하는 구조라, 과거 특정 시점의 시장/뉴스 상황을 재현해서 "그때 이 AI가 어떻게 판단했을지"를 기계적으로 재실행하는 건 불가능합니다(과거 데이터 재현 불가, 매 시점 LLM 재실행 비용도 비현실적). 대신 이 프로젝트가 갖춘 결정론적 규칙(`position-size`/`risk-reward`가 표현하는 방식)만 떼어낸 근사 전략입니다 — 결과를 해석할 때 이 한계를 항상 함께 고려하세요.
+
+
+## MCP 서버 (`mcp_server.py`)
+
+`mcp_server.py`는 위 계산·조회 도구를 [MCP(Model Context Protocol)](https://modelcontextprotocol.io) 서버로 노출합니다. Claude Code 밖의 클라이언트(Cursor, Codex, Claude Desktop 등)에서도 같은 결정론적 계산을 쓰게 하기 위한 얇은 어댑터입니다. 새 계산 로직은 없고 기존 함수를 그대로 호출하므로, 도구 결과 텍스트는 CLI 출력과 글자 단위로 같습니다.
+
+- **읽기 전용**: 계산과 조회만 노출합니다. 주문·자금 이동·파일 쓰기 기능은 없고(`SECURITY.md`의 범위), 모든 도구에 `readOnlyHint: true`가 붙습니다. 노출 도구 목록은 `tests/test_mcp_server.py`가 고정해 두어, 새 도구를 추가하려면 테스트를 함께 고쳐야 합니다.
+- **표준 라이브러리만 사용**: 공식 SDK(`mcp`)는 pydantic·starlette·uvicorn 등 10개 넘는 의존성을 끌고 와 이 폴더의 "외부 의존성 최소화" 규칙과 충돌하므로 stdio JSON-RPC를 직접 구현했습니다. 시세 조회(`quote`·`history`·`portfolio_dashboard`)에 필요한 `yfinance`만 기존과 같은 예외입니다.
+- **두 세대 프로토콜 지원**: `initialize` 핸드셰이크를 쓰는 2025-11-25 이하 버전과, 핸드셰이크 없이 요청마다 `_meta`로 버전을 싣고 `server/discover`로 탐색하는 2026-07-28 버전을 모두 받습니다.
+
+### 연결
+
+`pip install -r requirements.txt`(시세 조회에만 필요)를 한 뒤, 클라이언트에 이 파일의 **절대 경로**를 등록합니다.
+
+```bash
+claude mcp add ai-trader-team -- python /절대/경로/ai-trader-team/tools/mcp_server.py
+codex mcp add ai-trader-team -- python /절대/경로/ai-trader-team/tools/mcp_server.py
+```
+
+Claude Desktop·Cursor 등은 설정 JSON에 추가합니다 (Windows는 `C:/경로/...`처럼 슬래시를 쓰면 편합니다):
+
+```json
+{
+  "mcpServers": {
+    "ai-trader-team": {
+      "command": "python",
+      "args": ["/절대/경로/ai-trader-team/tools/mcp_server.py"]
+    }
+  }
+}
+```
+
+연결 없이 직접 확인하려면 메시지를 파이프로 넘겨 봅니다 (서버는 stdin이 닫히면 종료합니다):
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"position_size","arguments":{"account_size":"10000","risk_pct":"1","entry":"100","stop":"95"}}}' | python tools/mcp_server.py
+```
+
+### 노출 도구
+
+| 도구 | 대응 CLI | 비고 |
+|---|---|---|
+| `cross_validate` | `trading_rigor.py cross-validate` | 출처 2개 이상, 중위수 대비 1% 초과 편차 경고 |
+| `position_size` | `trading_rigor.py position-size` | |
+| `kelly_criterion` | `trading_rigor.py kelly` | |
+| `risk_reward` | `trading_rigor.py risk-reward` | |
+| `realized_pnl` | `trading_rigor.py realized-pnl` | |
+| `unrealized_pnl` | `trading_rigor.py unrealized-pnl` | |
+| `correlation` | `trading_rigor.py correlation` | |
+| `assess_edge` | `backtest_stats.py assess` | 거래별 R-멀티플의 통계적 유의성(PSR·DSR) 판정, `n_trials`에 탐색한 조합 수 |
+| `portfolio_heat` | `trading_rigor.py portfolio-heat` | `risk_pcts`(직접 입력) 또는 `positions_file`(원장) 중 정확히 하나 |
+| `quote` | `market_data.py quote` | 인터넷 필요 |
+| `history` | `market_data.py history` | 인터넷 필요 |
+| `portfolio_dashboard` | `portfolio_dashboard.py` | 인터넷 필요, `positions_file` 생략 시 `reports/positions.md` |
+| `backtest_run` | `backtest.py run` | 인터넷 필요, 티커 최대 30개, 거래 목록은 기본 생략 (아래 설명), `n_trials`로 탐색한 조합 수 전달 |
+| `backtest_walk_forward` | `backtest.py walk-forward` | 인터넷 필요, 티커 최대 30개, `param_grid` 최대 64개 조합 |
+
+사용상 알아둘 점:
+
+- **숫자 인자는 문자열을 권장합니다** (예: `"100.5"`). `Decimal`로 정확히 계산하려는 도구라 소수 정밀도를 지키기 위함이고, 숫자 리터럴도 받습니다. `NaN`/`Infinity`는 거부합니다.
+- **`positions_file`은 저장소의 `reports/` 안 `.md` 파일만 허용합니다.** `..`·심볼릭 링크로 밖을 가리키는 경로는 거부하고, 상대 경로는 서버의 작업 디렉터리가 아니라 저장소 루트 기준으로 해석합니다.
+- **경고는 오류가 아니라 결과의 `warnings`로 돌려줍니다.** CLI는 경고가 있으면 종료 코드 1을 내지만, MCP에는 종료 코드가 없으므로 `cross_validate`의 편차 경고나 `portfolio_heat`의 한도 초과도 정상 결과(`isError: false`)로 나옵니다. 모델이 `warnings`를 읽고 판단해야 합니다.
+- **입력 검증 실패·계산 오류·시세 조회 실패는 `isError: true`로** 원인 메시지와 함께 돌려줘, 모델이 인자를 고쳐 다시 호출할 수 있게 합니다. 알 수 없는 도구 이름 같은 요청 구조 오류만 JSON-RPC 오류입니다. 오류 메시지에 들어간 저장소 절대 경로는 `<repo>`로 가립니다.
+- **stdout은 프로토콜 전용입니다.** 도구 실행 중 라이브러리가 stdout에 출력해도 stderr로 돌립니다. 로그는 stderr에서 확인하세요.
+- **백테스트 도구의 응답 크기·상한**: 계산은 가볍지만(합성 데이터로 30종목×10년 워크포워드가 약 9초) 티커마다 시세를 조회하므로 티커가 많으면 수십 초 걸릴 수 있고, 서버는 요청을 순차로 처리합니다. 그래서 티커는 30개, `param_grid`는 64개 조합까지만 받습니다. `backtest_run`의 거래 목록은 10종목×4년이 약 450건(약 76KB)이라 **기본으로 생략**하고 `trades_omitted`(생략한 건수)만 돌려줍니다. `include_trades=true`면 청산일 순 앞 200건을 담고, 더 있으면 `trades_truncated: true`입니다 (`n_trades`·승률·총수익률 등 요약은 항상 전체 거래 기준). CLI는 거래 목록을 항상 전부 출력하므로 이 점만 다릅니다.
+- **백테스트 한계는 그대로입니다**: 4-agent 정성적 판단을 재현하지 않는 규칙 기반 근사 전략이고, 기본은 무마찰이라 `friction_pct`(예: `"0.1"`)와 함께 쓰는 것을 권합니다. 도구 설명에도 같은 경고가 들어 있습니다.
+- 이 서버가 여는 것은 **Tool 계층뿐**입니다. `/trade-team` 같은 4관점 병렬 워크플로우는 Claude Code의 스킬·서브에이전트가 필요합니다.

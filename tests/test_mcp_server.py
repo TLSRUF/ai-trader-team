@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -24,6 +25,7 @@ from unittest.mock import patch
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
+import backtest  # noqa: E402
 import market_data  # noqa: E402
 import mcp_server  # noqa: E402
 import trading_rigor  # noqa: E402
@@ -51,6 +53,8 @@ VALID_CALLS: dict[str, dict] = {
     "quote": {"ticker": "AAPL"},
     "history": {"ticker": "AAPL", "start": "2024-01-01", "end": "2024-02-01"},
     "portfolio_dashboard": {},
+    "backtest_run": {"tickers": ["AAPL"], "start": "2024-01-01", "end": "2024-12-31"},
+    "backtest_walk_forward": {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2024-01-01"},
 }
 
 EXPECTED_TOOLS = (
@@ -65,9 +69,11 @@ EXPECTED_TOOLS = (
     "quote",
     "history",
     "portfolio_dashboard",
+    "backtest_run",
+    "backtest_walk_forward",
 )
 
-NETWORK_TOOLS = {"quote", "history", "portfolio_dashboard"}
+NETWORK_TOOLS = {"quote", "history", "portfolio_dashboard", "backtest_run", "backtest_walk_forward"}
 
 
 def _fake_quote(ticker: str) -> dict:
@@ -594,6 +600,167 @@ class TestUnexpectedFailures(unittest.TestCase):
     def test_non_serializable_result_is_internal_error(self):
         with patch.object(trading_rigor, "risk_reward", return_value={"x": object()}), contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("내부 오류(TypeError)", tool_error_text(call_tool("risk_reward", VALID_CALLS["risk_reward"])))
+
+
+def _wavy_series(n_days: int = 560, start_date: str = "2022-01-01") -> list[dict]:
+    """진입 신호(SMA 상향 돌파)가 여러 번 나오도록 사인파를 얹은 결정론적 가격 시계열."""
+    from datetime import date, timedelta
+
+    first = date.fromisoformat(start_date)
+    return [
+        {"date": (first + timedelta(days=i)).isoformat(), "close": f"{100 + 10 * math.sin(i / 6) + i * 0.05:.2f}"}
+        for i in range(n_days)
+    ]
+
+
+class TestBacktestTools(unittest.TestCase):
+    RUN_ARGS = {"tickers": ["AAPL", "MSFT"], "start": "2022-01-01", "end": "2023-07-01"}
+    WF_ARGS = {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}
+
+    def setUp(self):
+        patcher = patch.object(market_data, "get_history", side_effect=lambda *_a, **_k: _wavy_series())
+        self.mock_history = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_fixture_series_actually_produces_trades(self):
+        # 아래 테스트들이 의미 있으려면 거래가 여러 건 나와야 한다.
+        direct = backtest.run_backtest(["AAPL"], "2022-01-01", "2023-07-01")
+        self.assertGreater(direct["n_trades"], 3)
+
+    def test_run_matches_direct_call_and_omits_trades_by_default(self):
+        direct = backtest.run_backtest(["AAPL", "MSFT"], "2022-01-01", "2023-07-01")
+        result = tool_json(call_tool("backtest_run", self.RUN_ARGS))
+        self.assertNotIn("trades", result)
+        self.assertEqual(result.pop("trades_omitted"), direct["n_trades"])
+        direct.pop("trades")
+        self.assertEqual(result, direct)
+
+    def test_run_include_trades(self):
+        direct = backtest.run_backtest(["AAPL"], "2022-01-01", "2023-07-01")
+        result = tool_json(call_tool("backtest_run", {**self.RUN_ARGS, "tickers": ["AAPL"], "include_trades": True}))
+        self.assertEqual(result["trades"], direct["trades"])
+        self.assertIs(result["trades_truncated"], False)
+        self.assertNotIn("trades_omitted", result)
+
+    def test_run_include_trades_is_capped(self):
+        with patch.object(mcp_server, "MAX_TRADES_IN_RESULT", 3):
+            result = tool_json(call_tool("backtest_run", {**self.RUN_ARGS, "include_trades": True}))
+        self.assertEqual(len(result["trades"]), 3)
+        self.assertIs(result["trades_truncated"], True)
+        self.assertGreater(result["n_trades"], 3)  # 요약은 전체 거래 기준이다
+
+    def test_run_passes_every_parameter_through(self):
+        args = {
+            **self.RUN_ARGS,
+            "sma_window": 5,
+            "stop_pct": "5",
+            "target_r_multiple": "2",
+            "max_hold_days": 60,
+            "risk_pct": "2",
+            "friction_pct": "0.1",
+            "max_heat_pct": "6",
+        }
+        direct = backtest.run_backtest(
+            ["AAPL", "MSFT"], "2022-01-01", "2023-07-01", sma_window=5, stop_pct="5", target_r_multiple="2",
+            max_hold_days=60, risk_pct_per_trade="2", friction_pct="0.1", max_heat_pct="6",
+        )
+        result = tool_json(call_tool("backtest_run", args))
+        self.assertEqual(result["total_return_pct"], direct["total_return_pct"])
+        self.assertEqual(result["n_trades"], direct["n_trades"])
+        self.assertEqual(result["skipped_for_heat_limit"], direct["skipped_for_heat_limit"])
+        # 기본값과는 실제로 다른 결과여야 매핑이 살아 있음을 확인할 수 있다.
+        default = tool_json(call_tool("backtest_run", self.RUN_ARGS))
+        self.assertNotEqual(result["total_return_pct"], default["total_return_pct"])
+
+    def test_run_fetches_each_ticker_with_the_requested_period(self):
+        call_tool("backtest_run", self.RUN_ARGS)
+        self.assertEqual([c.args for c in self.mock_history.call_args_list], [("AAPL", "2022-01-01", "2023-07-01"), ("MSFT", "2022-01-01", "2023-07-01")])
+
+    def test_run_ticker_limits(self):
+        too_many = {**self.RUN_ARGS, "tickers": [f"T{i}" for i in range(mcp_server.MAX_BACKTEST_TICKERS + 1)]}
+        self.assertIn("최대 30개", tool_error_text(call_tool("backtest_run", too_many)))
+        self.assertIn("최소 1개", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "tickers": []})))
+        self.assertIn("문자열 배열", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "tickers": ["AAPL", 5]})))
+        self.mock_history.assert_not_called()  # 상한 위반은 조회 전에 걸러낸다
+
+    def test_ticker_limit_boundary_is_allowed(self):
+        at_limit = {**self.RUN_ARGS, "tickers": [f"T{i}" for i in range(mcp_server.MAX_BACKTEST_TICKERS)]}
+        self.assertIn("n_trades", tool_json(call_tool("backtest_run", at_limit)))
+
+    def test_run_domain_errors_are_tool_errors(self):
+        self.assertIn("stop_pct", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "stop_pct": "0"})))
+        self.assertIn("sma_window", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "sma_window": 0})))
+
+    def test_run_history_failure_is_tool_error(self):
+        self.mock_history.side_effect = ValueError("'AAPL'의 2022-01-01~2023-07-01 기간 시세를 찾을 수 없습니다.")
+        self.assertIn("시세를 찾을 수 없습니다", tool_error_text(call_tool("backtest_run", self.RUN_ARGS)))
+
+    def test_walk_forward_matches_direct_call(self):
+        direct = backtest.run_walk_forward(["AAPL"], "2022-01-01", "2023-07-01")
+        self.assertEqual(tool_json(call_tool("backtest_walk_forward", self.WF_ARGS)), direct)
+
+    def test_walk_forward_parameters_and_custom_grid(self):
+        grid = [{"sma_window": "5", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "30"}]
+        args = {**self.WF_ARGS, "window_months": 6, "step_months": 3, "param_grid": grid, "friction_pct": "0.1", "risk_pct": "2"}
+        result = tool_json(call_tool("backtest_walk_forward", args))
+        direct = backtest.run_walk_forward(["AAPL"], "2022-01-01", "2023-07-01", window_months=6, step_months=3,
+                                           param_grid=grid, friction_pct="0.1", risk_pct_per_trade="2")
+        self.assertEqual(result, direct)
+        self.assertTrue(all(w["selected_params"] == grid[0] for w in result["windows"]))
+        self.assertEqual(result["windows"][0]["in_sample_period"][1], "2022-07-01")  # window_months=6이 반영됨
+
+    def test_walk_forward_invalid_grid_is_rejected_before_any_fetch(self):
+        bad_key = [{"sma_window": "5", "stop_pct": "8"}]
+        self.assertIn("키를 정확히", tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": bad_key})))
+        self.assertIn("비어 있지 않은", tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": []})))
+        self.mock_history.assert_not_called()
+
+    def test_walk_forward_grid_size_cap(self):
+        combo = {"sma_window": "5", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "30"}
+        text = tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": [combo] * (mcp_server.MAX_PARAM_GRID_SIZE + 1)}))
+        self.assertIn("최대 64개", text)
+        at_limit = tool_json(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": [combo] * mcp_server.MAX_PARAM_GRID_SIZE}))
+        self.assertIn("windows", at_limit)
+
+    def test_walk_forward_period_too_short(self):
+        args = {**self.WF_ARGS, "end": "2022-06-01"}
+        self.assertIn("walk-forward 윈도우를 만들 수 없습니다", tool_error_text(call_tool("backtest_walk_forward", args)))
+
+    def test_param_grid_values_must_be_numeric(self):
+        combo = {"sma_window": "five", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "30"}
+        self.assertIn("param_grid[0]", tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": [combo]})))
+        self.assertIn("객체여야", tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": ["x"]})))
+        self.assertIn("객체 배열", tool_error_text(call_tool("backtest_walk_forward", {**self.WF_ARGS, "param_grid": "x"})))
+
+    def test_integer_arguments(self):
+        for good in (5, "5", " 5 ", 5.0):
+            with self.subTest(good=good):
+                self.assertIn("n_trades", tool_json(call_tool("backtest_run", {**self.RUN_ARGS, "sma_window": good})))
+        for bad in (5.5, "5.5", "abc", "", True, float("inf"), [5], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.assertIn("sma_window", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "sma_window": bad})))
+
+    def test_boolean_argument_must_be_boolean(self):
+        for bad in ("true", 1, 0, "yes"):
+            with self.subTest(bad=bad):
+                self.assertIn("true 또는 false", tool_error_text(call_tool("backtest_run", {**self.RUN_ARGS, "include_trades": bad})))
+
+    def test_schemas_describe_the_new_argument_kinds(self):
+        listing = {t["name"]: t["inputSchema"] for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
+        run = listing["backtest_run"]["properties"]
+        self.assertEqual(run["tickers"]["items"], {"type": "string"})
+        self.assertEqual(run["sma_window"]["type"], "integer")
+        self.assertEqual(run["include_trades"]["type"], "boolean")
+        self.assertEqual(listing["backtest_run"]["required"], ["tickers", "start", "end"])
+        grid = listing["backtest_walk_forward"]["properties"]["param_grid"]["items"]
+        self.assertEqual(sorted(grid["required"]), sorted(backtest._PARAM_GRID_KEYS))
+        self.assertIs(grid["additionalProperties"], False)
+
+    def test_descriptions_state_the_qualitative_judgment_limit(self):
+        listing = {t["name"]: t["description"] for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
+        for name in ("backtest_run", "backtest_walk_forward"):
+            with self.subTest(tool=name):
+                self.assertIn("정성적 판단을 재현하지 않", listing[name])
 
 
 class TestReadOnlyGuarantee(_TempRepo):

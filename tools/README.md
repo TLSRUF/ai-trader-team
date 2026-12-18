@@ -133,6 +133,8 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"position_s
 | `quote` | `market_data.py quote` | 인터넷 필요 |
 | `history` | `market_data.py history` | 인터넷 필요 |
 | `portfolio_dashboard` | `portfolio_dashboard.py` | 인터넷 필요, `positions_file` 생략 시 `reports/positions.md` |
+| `backtest_run` | `backtest.py run` | 인터넷 필요, 티커 최대 30개, 거래 목록은 기본 생략 (아래 설명) |
+| `backtest_walk_forward` | `backtest.py walk-forward` | 인터넷 필요, 티커 최대 30개, `param_grid` 최대 64개 조합 |
 
 사용상 알아둘 점:
 
@@ -141,5 +143,6 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"position_s
 - **경고는 오류가 아니라 결과의 `warnings`로 돌려줍니다.** CLI는 경고가 있으면 종료 코드 1을 내지만, MCP에는 종료 코드가 없으므로 `cross_validate`의 편차 경고나 `portfolio_heat`의 한도 초과도 정상 결과(`isError: false`)로 나옵니다. 모델이 `warnings`를 읽고 판단해야 합니다.
 - **입력 검증 실패·계산 오류·시세 조회 실패는 `isError: true`로** 원인 메시지와 함께 돌려줘, 모델이 인자를 고쳐 다시 호출할 수 있게 합니다. 알 수 없는 도구 이름 같은 요청 구조 오류만 JSON-RPC 오류입니다. 오류 메시지에 들어간 저장소 절대 경로는 `<repo>`로 가립니다.
 - **stdout은 프로토콜 전용입니다.** 도구 실행 중 라이브러리가 stdout에 출력해도 stderr로 돌립니다. 로그는 stderr에서 확인하세요.
-- `backtest.py`는 실행 시간이 길어 노출하지 않았습니다.
+- **백테스트 도구의 응답 크기·상한**: 계산은 가볍지만(합성 데이터로 30종목×10년 워크포워드가 약 9초) 티커마다 시세를 조회하므로 티커가 많으면 수십 초 걸릴 수 있고, 서버는 요청을 순차로 처리합니다. 그래서 티커는 30개, `param_grid`는 64개 조합까지만 받습니다. `backtest_run`의 거래 목록은 10종목×4년이 약 450건(약 76KB)이라 **기본으로 생략**하고 `trades_omitted`(생략한 건수)만 돌려줍니다. `include_trades=true`면 청산일 순 앞 200건을 담고, 더 있으면 `trades_truncated: true`입니다 (`n_trades`·승률·총수익률 등 요약은 항상 전체 거래 기준). CLI는 거래 목록을 항상 전부 출력하므로 이 점만 다릅니다.
+- **백테스트 한계는 그대로입니다**: 4-agent 정성적 판단을 재현하지 않는 규칙 기반 근사 전략이고, 기본은 무마찰이라 `friction_pct`(예: `"0.1"`)와 함께 쓰는 것을 권합니다. 도구 설명에도 같은 경고가 들어 있습니다.
 - 이 서버가 여는 것은 **Tool 계층뿐**입니다. `/trade-team` 같은 4관점 병렬 워크플로우는 Claude Code의 스킬·서브에이전트가 필요합니다.

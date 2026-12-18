@@ -20,6 +20,10 @@ Claude Code 밖의 MCP 클라이언트(Cursor, Codex, Claude Desktop 등)에서�
 - **stdout 오염 방지**: stdout은 프로토콜 메시지 전용이다. 도구 실행 중 라이브러리가
   stdout에 출력해도 stderr로 돌려, 프로토콜 스트림이 깨지지 않게 한다.
 
+`backtest_run`/`backtest_walk_forward`는 시세를 조회한 뒤 규칙 기반 근사 전략을 시뮬레이션한다
+(계산은 가볍고 시간은 시세 조회가 좌우한다). `trades` 목록은 기본으로 생략하고, 티커 수와
+파라미터 그리드 크기에 상한을 둬 과도한 요청을 막는다.
+
 숫자 인자는 소수 정밀도를 지키기 위해 문자열(예: "100.5")로 받는 것을 권장하고, 숫자
 리터럴도 허용한다. 결과는 CLI와 같은 JSON 텍스트다 (`Decimal` 값은 문자열 그대로).
 
@@ -43,6 +47,7 @@ from decimal import DecimalException
 from pathlib import Path
 from typing import Any
 
+import backtest
 import market_data
 import portfolio_dashboard
 import trading_rigor
@@ -74,6 +79,13 @@ UNSUPPORTED_PROTOCOL_VERSION = -32022
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORTS_DIR = REPO_ROOT / "reports"
 DEFAULT_POSITIONS_FILE = "reports/positions.md"
+
+# 과도한 요청 방지 상한. 계산은 가볍지만(30종목×10년 워크포워드가 약 9초) 티커마다 시세를 조회하고,
+# 서버는 요청을 순차로 처리하므로 한 요청이 오래 걸리면 그동안 다른 요청이 기다린다.
+MAX_BACKTEST_TICKERS = 30
+MAX_PARAM_GRID_SIZE = 64
+# include_trades=true일 때 돌려주는 거래 수 상한 (거래 1건 약 170바이트 — 수백 건이면 토큰 낭비).
+MAX_TRADES_IN_RESULT = 200
 
 CAPABILITIES = {"tools": {"listChanged": False}}
 
@@ -109,6 +121,18 @@ _KIND_SCHEMAS: dict[str, dict] = {
     "number": {"type": "string"},
     "numbers": {"type": "array", "items": {"type": "string"}},
     "number_map": {"type": "object", "additionalProperties": {"type": "string"}},
+    "integer": {"type": "integer"},
+    "boolean": {"type": "boolean"},
+    "texts": {"type": "array", "items": {"type": "string"}},
+    "param_grid": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in backtest._PARAM_GRID_KEYS},
+            "required": list(backtest._PARAM_GRID_KEYS),
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -123,6 +147,22 @@ def _check_number(label: str, value: Any) -> Any:
     if not parsed.is_finite():
         raise ToolInputError(f"{label}: NaN/Infinity는 사용할 수 없습니다.")
     return value
+
+
+def _check_integer(label: str, value: Any) -> int:
+    """정수 또는 정수 문자열을 int로 바꾼다 (불리언·소수·빈 문자열은 거부)."""
+    if isinstance(value, bool):
+        raise ToolInputError(f"{label}: 정수여야 합니다.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
+    raise ToolInputError(f"{label}: 정수여야 합니다 (받은 값: {value!r}).")
 
 
 @dataclass(frozen=True)
@@ -142,6 +182,25 @@ class Param:
             return value
         if self.kind == "number":
             return _check_number(self.name, value)
+        if self.kind == "integer":
+            return _check_integer(self.name, value)
+        if self.kind == "boolean":
+            if not isinstance(value, bool):
+                raise ToolInputError(f"{self.name}: true 또는 false여야 합니다.")
+            return value
+        if self.kind == "texts":
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ToolInputError(f"{self.name}: 문자열 배열이어야 합니다.")
+            return value
+        if self.kind == "param_grid":
+            if not isinstance(value, list):
+                raise ToolInputError(f"{self.name}: 객체 배열이어야 합니다.")
+            for i, combo in enumerate(value):
+                if not isinstance(combo, dict):
+                    raise ToolInputError(f"{self.name}[{i}]: 객체여야 합니다.")
+                for key, item in combo.items():
+                    _check_number(f"{self.name}[{i}][{key!r}]", item)
+            return value
         if self.kind == "numbers":
             if not isinstance(value, list):
                 raise ToolInputError(f"{self.name}: 배열이어야 합니다.")
@@ -279,6 +338,58 @@ def _portfolio_dashboard(a: dict) -> Any:
     return portfolio_dashboard.build_dashboard(_resolve_positions_file(a.get("positions_file", DEFAULT_POSITIONS_FILE)))
 
 
+# MCP 인자 이름 → backtest 함수 인자 이름 (CLI 옵션 이름과 맞춘 것은 그대로, 나머지는 함수 쪽 이름으로)
+_RUN_ARG_MAP = {
+    "sma_window": "sma_window",
+    "stop_pct": "stop_pct",
+    "target_r_multiple": "target_r_multiple",
+    "max_hold_days": "max_hold_days",
+    "risk_pct": "risk_pct_per_trade",
+    "friction_pct": "friction_pct",
+    "max_heat_pct": "max_heat_pct",
+}
+_WALK_FORWARD_ARG_MAP = {
+    "window_months": "window_months",
+    "step_months": "step_months",
+    "risk_pct": "risk_pct_per_trade",
+    "friction_pct": "friction_pct",
+    "max_heat_pct": "max_heat_pct",
+    "param_grid": "param_grid",
+}
+
+
+def _backtest_kwargs(a: dict, arg_map: dict[str, str]) -> dict:
+    """호출자가 지정한 인자만 골라 함수 인자 이름으로 바꾼다 — 나머지는 함수 기본값에 맡긴다."""
+    return {fn_name: a[name] for name, fn_name in arg_map.items() if name in a}
+
+
+def _require_ticker_limit(tickers: list[str]) -> list[str]:
+    if len(tickers) > MAX_BACKTEST_TICKERS:
+        raise ValueError(f"티커는 최대 {MAX_BACKTEST_TICKERS}개까지 허용됩니다 (받은 개수: {len(tickers)}).")
+    return tickers
+
+
+def _backtest_run(a: dict) -> Any:
+    tickers = _require_ticker_limit(a["tickers"])
+    result = backtest.run_backtest(tickers, a["start"], a["end"], **_backtest_kwargs(a, _RUN_ARG_MAP))
+    # 거래 목록은 10종목×4년이 447건(약 76KB)이라 기본으로 생략한다. n_trades·승률·총수익률 등 요약은 그대로다.
+    trades = result.pop("trades")
+    if a.get("include_trades", False):
+        result["trades"] = trades[:MAX_TRADES_IN_RESULT]
+        result["trades_truncated"] = len(trades) > MAX_TRADES_IN_RESULT
+    else:
+        result["trades_omitted"] = len(trades)
+    return result
+
+
+def _backtest_walk_forward(a: dict) -> Any:
+    tickers = _require_ticker_limit(a["tickers"])
+    param_grid = a.get("param_grid")
+    if param_grid is not None and len(param_grid) > MAX_PARAM_GRID_SIZE:
+        raise ValueError(f"param_grid는 최대 {MAX_PARAM_GRID_SIZE}개 조합까지 허용됩니다 (받은 개수: {len(param_grid)}).")
+    return backtest.run_walk_forward(tickers, a["start"], a["end"], **_backtest_kwargs(a, _WALK_FORWARD_ARG_MAP))
+
+
 def _num(name: str, description: str, required: bool = True) -> Param:
     return Param(name, "number", description, required)
 
@@ -401,6 +512,56 @@ TOOLS: tuple[Tool, ...] = (
         "일부 티커의 조회가 실패해도 나머지는 계속 처리하고 실패는 errors에 담는다. 인터넷 연결이 필요하다.",
         (Param("positions_file", "text", f"{_POSITIONS_FILE_HELP} 생략하면 reports/positions.md", required=False),),
         _portfolio_dashboard,
+        open_world=True,
+    ),
+    Tool(
+        "backtest_run",
+        "추세추종 백테스트",
+        "SMA 상향 돌파 진입 + 고정% 손절 + 고정 R:R 목표가라는 기계적 근사 전략을 과거 시세로 시뮬레이션한다. "
+        "⚠️ 이 전략은 4-agent 정성적 판단을 재현하지 않는다 — 규칙화할 수 있는 부분만 떼어낸 근사이며 "
+        "미래 수익을 보장하지 않는다. 기본 파라미터는 2023~2025년에 튜닝된 값이고 기본은 무마찰이라 낙관적일 수 있으니 "
+        "friction_pct(예: \"0.1\")를 함께 쓰는 것을 권한다. 티커마다 시세를 조회하므로 티커가 많으면 수십 초 걸릴 수 있다. "
+        f"거래 목록은 기본으로 생략한다 (include_trades=true면 앞 {MAX_TRADES_IN_RESULT}건).",
+        (
+            Param("tickers", "texts", f"티커 배열 (예: [\"AAPL\", \"MSFT\"], 최대 {MAX_BACKTEST_TICKERS}개)"),
+            Param("start", "text", "시작일 YYYY-MM-DD (포함)"),
+            Param("end", "text", "종료일 YYYY-MM-DD (미포함)"),
+            Param("sma_window", "integer", f"이동평균 기간(거래일), 기본 {backtest.DEFAULT_SMA_WINDOW}", required=False),
+            _num("stop_pct", f"손절 폭(%, 진입가 대비), 기본 \"{backtest.DEFAULT_STOP_PCT}\"", required=False),
+            _num("target_r_multiple", f"목표 R-멀티플, 기본 \"{backtest.DEFAULT_TARGET_R_MULTIPLE}\"", required=False),
+            Param("max_hold_days", "integer", f"최대 보유일, 기본 {backtest.DEFAULT_MAX_HOLD_DAYS}", required=False),
+            _num("risk_pct", "거래당 계좌 리스크 비율(%), 기본 \"1\"", required=False),
+            _num("friction_pct", "거래 왕복 비용(수수료+슬리피지 근사, %), 기본 \"0\"(무마찰)", required=False),
+            _num("max_heat_pct", "동시 보유 포지션 총 리스크% 한도 (예: \"6\"). 생략하면 한도 없음", required=False),
+            Param("include_trades", "boolean", "true면 거래 목록을 포함한다 (기본 false)", required=False),
+        ),
+        _backtest_run,
+        open_world=True,
+    ),
+    Tool(
+        "backtest_walk_forward",
+        "워크포워드 검증",
+        "롤링 윈도우로 in-sample 구간에서만 파라미터를 고르고, 한 번도 보지 않은 다음 out-of-sample 구간에 적용해 과최적화 여부를 "
+        "확인한다. ⚠️ backtest_run과 같은 기계적 근사 전략이며 4-agent 정성적 판단을 재현하지 않는다. "
+        f"param_grid를 생략하면 기본 {len(backtest.DEFAULT_WALK_FORWARD_PARAM_GRID)}개 조합을 탐색한다. 티커마다 시세를 조회한다.",
+        (
+            Param("tickers", "texts", f"티커 배열 (최대 {MAX_BACKTEST_TICKERS}개)"),
+            Param("start", "text", "전체 검증 시작일 YYYY-MM-DD"),
+            Param("end", "text", "전체 검증 종료일 YYYY-MM-DD"),
+            Param("window_months", "integer", "in-sample(파라미터 선택) 구간 길이(개월), 기본 12", required=False),
+            Param("step_months", "integer", "out-of-sample 구간 길이·롤링 스텝(개월), 기본 6", required=False),
+            _num("risk_pct", "거래당 계좌 리스크 비율(%), 기본 \"1\"", required=False),
+            _num("friction_pct", "거래 왕복 비용(%), 기본 \"0\"", required=False),
+            _num("max_heat_pct", "동시 보유 포지션 총 리스크% 한도. 생략하면 한도 없음", required=False),
+            Param(
+                "param_grid",
+                "param_grid",
+                f"탐색할 파라미터 조합 배열 (최대 {MAX_PARAM_GRID_SIZE}개). 각 원소는 sma_window·stop_pct·target_r_multiple·"
+                "max_hold_days 키를 모두 가진 객체",
+                required=False,
+            ),
+        ),
+        _backtest_walk_forward,
         open_world=True,
     ),
 )

@@ -20,6 +20,7 @@ Claude Code 밖의 MCP 클라이언트(Cursor, Codex, Claude Desktop 등)에서�
 - **stdout 오염 방지**: stdout은 프로토콜 메시지 전용이다. 도구 실행 중 라이브러리가
   stdout에 출력해도 stderr로 돌려, 프로토콜 스트림이 깨지지 않게 한다.
 
+`assess_edge`는 거래별 R-멀티플의 통계적 유의성(PSR/DSR)을 판정하는 순수 계산 도구다.
 `backtest_run`/`backtest_walk_forward`는 시세를 조회한 뒤 규칙 기반 근사 전략을 시뮬레이션한다
 (계산은 가볍고 시간은 시세 조회가 좌우한다). `trades` 목록은 기본으로 생략하고, 티커 수와
 파라미터 그리드 크기에 상한을 둬 과도한 요청을 막는다.
@@ -48,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 import backtest
+import backtest_stats
 import market_data
 import portfolio_dashboard
 import trading_rigor
@@ -326,6 +328,10 @@ def _portfolio_heat(a: dict) -> Any:
     return trading_rigor.portfolio_heat(risk_pcts, max_heat_pct)
 
 
+def _assess_edge(a: dict) -> Any:
+    return backtest_stats.assess_r_multiples(a["r_multiples"], n_trials=a.get("n_trials", 1))
+
+
 def _quote(a: dict) -> Any:
     return market_data.get_quote(a["ticker"])
 
@@ -347,6 +353,7 @@ _RUN_ARG_MAP = {
     "risk_pct": "risk_pct_per_trade",
     "friction_pct": "friction_pct",
     "max_heat_pct": "max_heat_pct",
+    "n_trials": "n_trials",
 }
 _WALK_FORWARD_ARG_MAP = {
     "window_months": "window_months",
@@ -474,6 +481,19 @@ TOOLS: tuple[Tool, ...] = (
         _correlation,
     ),
     Tool(
+        "assess_edge",
+        "성과의 통계적 유의성 판정",
+        "거래별 R-멀티플로 \"이 성과가 우연이 아닌가\"를 판정한다: 거래 단위 Sharpe, t통계량, Probabilistic Sharpe Ratio, "
+        "여러 조합 중 최고를 고른 효과를 반영한 Deflated Sharpe Ratio, 95% 신뢰에 필요한 최소 거래 수, 종합 판정. "
+        "n_trials는 이 결과를 고르기까지 탐색한 파라미터 조합/전략 수다 — 1이면 \"파라미터를 이 데이터를 보기 전에 정했다\"는 가정이고, "
+        "튜닝했다면 시도한 수를 넣어야 한다. 거래 단위 Sharpe는 연환산 Sharpe와 비교할 수 없고 거래가 서로 독립이라고 가정한다. 거래는 최소 5건 필요하다.",
+        (
+            Param("r_multiples", "numbers", "거래별 R-멀티플 배열 (예: [\"3\", \"-1\", \"-1\", \"2.5\", \"-1\", \"3\"])"),
+            Param("n_trials", "integer", "탐색한 파라미터 조합/전략 수 (1 이상), 기본 1", required=False),
+        ),
+        _assess_edge,
+    ),
+    Tool(
         "portfolio_heat",
         "포트폴리오 히트(총 리스크%)",
         "동시 보유 포지션의 계좌 대비 리스크%를 합산해, 전부 손절될 때 계좌가 잃는 비율이 한도를 넘는지 확인한다. "
@@ -520,7 +540,8 @@ TOOLS: tuple[Tool, ...] = (
         "SMA 상향 돌파 진입 + 고정% 손절 + 고정 R:R 목표가라는 기계적 근사 전략을 과거 시세로 시뮬레이션한다. "
         "⚠️ 이 전략은 4-agent 정성적 판단을 재현하지 않는다 — 규칙화할 수 있는 부분만 떼어낸 근사이며 "
         "미래 수익을 보장하지 않는다. 기본 파라미터는 2023~2025년에 튜닝된 값이고 기본은 무마찰이라 낙관적일 수 있으니 "
-        "friction_pct(예: \"0.1\")를 함께 쓰는 것을 권한다. 티커마다 시세를 조회하므로 티커가 많으면 수십 초 걸릴 수 있다. "
+        "friction_pct(예: \"0.1\")를 함께 쓰는 것을 권한다. 결과의 significance는 이 성과가 우연이 아닌지 따진 것으로, "
+        "파라미터를 탐색했다면 n_trials를 꼭 넘겨야 한다. 티커마다 시세를 조회하므로 티커가 많으면 수십 초 걸릴 수 있다. "
         f"거래 목록은 기본으로 생략한다 (include_trades=true면 앞 {MAX_TRADES_IN_RESULT}건).",
         (
             Param("tickers", "texts", f"티커 배열 (예: [\"AAPL\", \"MSFT\"], 최대 {MAX_BACKTEST_TICKERS}개)"),
@@ -534,6 +555,12 @@ TOOLS: tuple[Tool, ...] = (
             _num("friction_pct", "거래 왕복 비용(수수료+슬리피지 근사, %), 기본 \"0\"(무마찰)", required=False),
             _num("max_heat_pct", "동시 보유 포지션 총 리스크% 한도 (예: \"6\"). 생략하면 한도 없음", required=False),
             Param("include_trades", "boolean", "true면 거래 목록을 포함한다 (기본 false)", required=False),
+            Param(
+                "n_trials",
+                "integer",
+                "이 파라미터를 고르기까지 탐색한 조합 수 (기본 1). 튜닝했다면 시도한 수를 넣어야 significance(다중검정 보정)가 의미 있다",
+                required=False,
+            ),
         ),
         _backtest_run,
         open_world=True,
@@ -543,7 +570,9 @@ TOOLS: tuple[Tool, ...] = (
         "워크포워드 검증",
         "롤링 윈도우로 in-sample 구간에서만 파라미터를 고르고, 한 번도 보지 않은 다음 out-of-sample 구간에 적용해 과최적화 여부를 "
         "확인한다. ⚠️ backtest_run과 같은 기계적 근사 전략이며 4-agent 정성적 판단을 재현하지 않는다. "
-        f"param_grid를 생략하면 기본 {len(backtest.DEFAULT_WALK_FORWARD_PARAM_GRID)}개 조합을 탐색한다. 티커마다 시세를 조회한다.",
+        f"param_grid를 생략하면 기본 {len(backtest.DEFAULT_WALK_FORWARD_PARAM_GRID)}개 조합을 탐색한다. 윈도우별 in_sample_selection_check는 "
+        "in-sample 최고 조합이 우연히 가장 잘 나온 것으로 설명되는 정도(Deflated Sharpe)이고, overall_out_of_sample.significance는 "
+        "선택에 쓰이지 않은 구간의 성과가 우연이 아닌지 따진 것이다. 티커마다 시세를 조회한다.",
         (
             Param("tickers", "texts", f"티커 배열 (최대 {MAX_BACKTEST_TICKERS}개)"),
             Param("start", "text", "전체 검증 시작일 YYYY-MM-DD"),

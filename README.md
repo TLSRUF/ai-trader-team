@@ -125,6 +125,11 @@ python tools/backtest.py walk-forward --tickers '["AAPL","MSFT","NVDA"]' \
 크게 상회합니다. 자세한 방법론·데이터 출처·한계는 `reports/2026-08-26-performance-vs-sp500.md`를
 참고하세요.
 
+**이 성과가 우연이 아닌지도 따져 봤습니다** (`reports/2026-12-18-backtest-significance.md`).
+2023~2025년의 이익은 파라미터를 수천 조합 탐색해서 골랐다고 가정해도 우연으로 설명되지 않습니다.
+다만 튜닝에 쓰이지 않은 2022년은 "지수보다 덜 잃었다"일 뿐 거래 기대값이 양이라는 통계적 증거는
+없습니다 — "하락장에서도 통한다"고 단정할 근거는 약합니다.
+
 ## 샘플 출력
 
 `/trade-team`은 4개 관점 서브에이전트를 병렬 실행해 아래처럼 하나의 리포트로 종합합니다 (아래는 [reports/examples/trade-team-example.md](reports/examples/trade-team-example.md)에서 발췌한 예시 데이터입니다 — 실제 투자 판단에 사용하지 마세요):

@@ -42,6 +42,7 @@ import json
 import sys
 from decimal import Decimal, DecimalException
 
+import backtest_stats
 import market_data
 from cli_utils import force_utf8_stdio
 from trading_rigor import exact
@@ -256,6 +257,30 @@ def aggregate_results(
     }
 
 
+def _r_values(trades: list[dict]) -> list[float]:
+    return [float(t["r_multiple"]) for t in trades]
+
+
+def _selection_check(best_trades: list[dict], trial_sharpes: list[float]) -> dict:
+    """그리드에서 고른 in-sample 최고 조합이 "우연히 가장 잘 나온 것"으로 설명되는 정도를 요약한다.
+
+    그리드 전체의 거래 단위 Sharpe 산포로 기대 최대 Sharpe를 구해 Deflated Sharpe를 계산한다.
+    (선택 기준은 총수익률이지만, 그 선택이 Sharpe를 부풀리는 효과를 보는 근사다.) 값이 낮으면 in-sample
+    성과가 선택 편향으로 설명된다는 뜻이고, out-of-sample 성과가 그보다 나쁘면 그 때문일 가능성이 크다.
+    """
+    sig = backtest_stats.assess_r_multiples(_r_values(best_trades), trial_sharpes=trial_sharpes)
+    if sig["status"] != "ok":
+        return {"status": sig["status"], "n_trials": len(trial_sharpes), "reason": sig["reason"]}
+    return {
+        "status": "ok",
+        "n_trials": sig["n_trials"],
+        "best_sharpe_per_trade": sig["sharpe_per_trade"],
+        "expected_max_sharpe_if_no_edge": sig["benchmark_sharpe"],
+        "deflated_probability": sig["deflated_probability"],
+        "verdict": sig["verdict"],
+    }
+
+
 DEFAULT_WALK_FORWARD_PARAM_GRID: list[dict[str, str]] = [
     {
         "sma_window": sw,
@@ -376,6 +401,7 @@ def walk_forward(
 
     for in_start, in_end, oos_start, oos_end in windows:
         best_params, best_score, best_in_sample = None, None, None
+        trial_sharpes: list[float] = []  # 그리드 조합별 in-sample 거래 단위 Sharpe — 선택 편향(다중검정) 보정에 쓴다
         for params in param_grid:
             trades_by_ticker = {
                 ticker: simulate_trend_strategy(
@@ -385,6 +411,7 @@ def walk_forward(
             }
             in_sample = aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
             score = Decimal(in_sample["total_return_pct"])
+            trial_sharpes.append(backtest_stats.trade_sharpe(_r_values(in_sample["trades"])))
             if best_score is None or score > best_score:
                 best_score, best_params, best_in_sample = score, params, in_sample
 
@@ -404,6 +431,7 @@ def walk_forward(
                 "out_of_sample_period": [oos_start, oos_end],
                 "selected_params": best_params,
                 "in_sample_return_pct": best_in_sample["total_return_pct"],
+                "in_sample_selection_check": _selection_check(best_in_sample["trades"], trial_sharpes),
                 "out_of_sample_return_pct": oos_result["total_return_pct"],
                 "out_of_sample_n_trades": oos_result["n_trades"],
                 "out_of_sample_win_rate_pct": oos_result["win_rate_pct"],
@@ -419,6 +447,8 @@ def walk_forward(
             "win_rate_pct": overall["win_rate_pct"],
             "total_return_pct": overall["total_return_pct"],
             "skipped_for_heat_limit": overall["skipped_for_heat_limit"],
+            # out-of-sample 거래에는 파라미터 선택에 쓰인 데이터가 섞여 있지 않으므로 n_trials=1이 맞다.
+            "significance": backtest_stats.assess_r_multiples(_r_values(overall["trades"])),
         },
     }
 
@@ -442,13 +472,20 @@ def run_backtest(
     risk_pct_per_trade="1",
     friction_pct="0",
     max_heat_pct=None,
+    n_trials=1,
 ) -> dict:
     """티커별 시세를 조회해 추세추종 백테스트를 실행하고 하나의 계좌 단위로 집계한다.
 
     CLI `run`과 MCP `backtest_run`이 공유하는 진입점이다 — "시세 조회 → 티커별 시뮬레이션 →
     `aggregate_results`" 흐름을 `main()`에서 떼어내, 호출하는 쪽마다 같은 조립을 되풀이하지
-    않게 한다. 반환값은 `aggregate_results`와 같다.
+    않게 한다. 반환값은 `aggregate_results`에 이 성과가 우연이 아닌지 따지는 `significance`
+    블록(`backtest_stats.assess_r_multiples`)을 더한 것이다.
+
+    Args:
+        n_trials: 이 파라미터를 고르기까지 탐색한 조합 수. 1이면 파라미터를 이 데이터를 보기 전에
+            정했다는 가정이다 — 튜닝했다면 시도한 수를 넘겨야 `significance`가 부풀려지지 않는다.
     """
+    backtest_stats.validate_n_trials(n_trials)  # 시세 조회 전에 걸러낸다
     tickers = _require_tickers(tickers)
     trades_by_ticker = {}
     for ticker in tickers:
@@ -461,7 +498,11 @@ def run_backtest(
             max_hold_days=max_hold_days,
             friction_pct=friction_pct,
         )
-    return aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
+    result = aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
+    trades = result.pop("trades")  # 긴 거래 목록은 출력 맨 끝에 두려고 잠시 뺐다가 다시 붙인다
+    result["significance"] = backtest_stats.assess_r_multiples(_r_values(trades), n_trials=n_trials)
+    result["trades"] = trades
+    return result
 
 
 def run_walk_forward(
@@ -530,6 +571,12 @@ def main(argv: list[str] | None = None) -> int:
         help="동시 보유 포지션 총 리스크%% 한도 (예: 6). 지정 시 tools/trading_rigor.py "
         "portfolio-heat와 같은 방식으로 한도 초과 신규 진입을 스킵한다. 기본 None(한도 없음)",
     )
+    p_run.add_argument(
+        "--n-trials",
+        type=int,
+        default=1,
+        help="이 파라미터를 고르기까지 탐색한 조합 수, 기본 1. 튜닝했다면 시도한 수를 넣어야 significance(다중검정 보정)가 의미 있다",
+    )
 
     p_wf = sub.add_parser(
         "walk-forward", help="롤링 윈도우로 in-sample에서 파라미터를 고르고 out-of-sample에 적용해 검증한다"
@@ -569,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
                 risk_pct_per_trade=args.risk_pct,
                 friction_pct=args.friction_pct,
                 max_heat_pct=args.max_heat_pct,
+                n_trials=args.n_trials,
             )
         elif args.command == "walk-forward":
             tickers = json.loads(args.tickers) if args.tickers else [args.ticker]

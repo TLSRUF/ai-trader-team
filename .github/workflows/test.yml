@@ -61,3 +61,15 @@ jobs:
 
       - name: Check agents structure
         run: python scripts/check_agents.py
+
+      - name: Run documented install command (exec bit regression guard)
+        # README가 안내하는 `./scripts/install-claude-commands.sh`를 그대로 실행한다.
+        # 스크립트가 100644(실행 비트 없음)로 커밋되면 새로 클론한 Linux/macOS에서
+        # "Permission denied"(exit 126)로 실패하는데(#275), Windows 러너는 실행 비트를
+        # 구분하지 못하므로 Linux에서만 검증한다. 동기화 검사(check_skills.py)가 설치
+        # 결과에 가려지지 않도록 반드시 그 뒤에 두고, 설치가 커밋된 생성물과 다른
+        # 내용을 만들지도 않는지(멱등) 함께 확인한다.
+        if: runner.os == 'Linux'
+        run: |
+          ./scripts/install-claude-commands.sh
+          test -z "$(git status --porcelain -- .claude/commands)"

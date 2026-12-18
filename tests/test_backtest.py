@@ -289,6 +289,64 @@ class TestWalkForward(unittest.TestCase):
             self.assertEqual(w["selected_params"], custom[0])
 
 
+class TestRunBacktestAndRunWalkForward(unittest.TestCase):
+    """CLI(`main`)와 MCP 서버가 공유하는 `run_backtest`/`run_walk_forward` 진입점."""
+
+    def test_run_backtest_equals_manual_composition(self):
+        prices = [100 + (i % 20) * 0.5 + i * 0.05 for i in range(200)]
+        closes = _closes(prices)
+        with patch("backtest.market_data.get_history", return_value=closes) as mock_history:
+            result = backtest.run_backtest(["AAA", "BBB"], "2024-01-01", "2024-08-01", friction_pct="0.1")
+        manual = aggregate_results(
+            {t: simulate_trend_strategy(closes, "10", "3", "3", "120", "0.1") for t in ("AAA", "BBB")}, "1", None
+        )
+        self.assertEqual(result, manual)
+        self.assertEqual([c.args for c in mock_history.call_args_list], [("AAA", "2024-01-01", "2024-08-01"), ("BBB", "2024-01-01", "2024-08-01")])
+
+    def test_run_backtest_defaults_match_the_tuned_cli_defaults(self):
+        self.assertEqual(
+            (backtest.DEFAULT_SMA_WINDOW, backtest.DEFAULT_STOP_PCT, backtest.DEFAULT_TARGET_R_MULTIPLE, backtest.DEFAULT_MAX_HOLD_DAYS),
+            ("10", "3", "3", "120"),
+        )
+
+    def test_run_backtest_rejects_bad_ticker_arguments_before_fetching(self):
+        with patch("backtest.market_data.get_history") as mock_history:
+            for bad in ([], "AAPL", None, {"a": 1}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backtest.run_backtest(bad, "2024-01-01", "2024-06-01")
+        mock_history.assert_not_called()
+
+    def test_run_walk_forward_equals_manual_composition(self):
+        closes = _closes([100 + (i % 30) * 0.4 + i * 0.03 for i in range(731)], start_date="2024-01-01")
+        with patch("backtest.market_data.get_history", return_value=closes):
+            result = backtest.run_walk_forward(["AAA"], "2024-01-01", "2026-01-01")
+        self.assertEqual(result, walk_forward({"AAA": closes}, "2024-01-01", "2026-01-01"))
+
+    def test_run_walk_forward_validates_the_grid_before_fetching(self):
+        with patch("backtest.market_data.get_history") as mock_history:
+            for bad in ([], {"sma_window": "10"}, [{"sma_window": "10"}]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backtest.run_walk_forward(["AAA"], "2024-01-01", "2026-01-01", param_grid=bad)
+            with self.assertRaises(ValueError):
+                backtest.run_walk_forward([], "2024-01-01", "2026-01-01")
+        mock_history.assert_not_called()
+
+    def test_cli_rejects_bad_grid_without_fetching(self):
+        with patch("backtest.market_data.get_history") as mock_history, contextlib.redirect_stderr(io.StringIO()):
+            code = backtest.main(
+                ["walk-forward", "--ticker", "AAA", "--start", "2024-01-01", "--end", "2026-01-01", "--param-grid", "[]"]
+            )
+        self.assertEqual(code, 1)
+        mock_history.assert_not_called()
+
+    def test_cli_non_list_tickers_json_is_a_clean_error(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = backtest.main(["run", "--tickers", '"AAPL"', "--start", "2024-01-01", "--end", "2024-06-01"])
+        self.assertEqual(code, 1)
+        self.assertIn("티커 문자열 배열", stderr.getvalue())
+
+
 class TestMainDecimalExceptionHandling(unittest.TestCase):
     def test_stray_decimal_exception_is_reported_cleanly_not_raised(self):
         # 근본 원인(stop_pct<=0 검증 누락)은 이미 수정했지만, 앞으로 나올 수 있는

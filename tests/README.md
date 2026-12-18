@@ -13,8 +13,8 @@
 | [`test_market_data.py`](test_market_data.py) | `tools/market_data.py` — 시세 파싱·에러 처리 (`unittest.mock`으로 yfinance를 모킹, 실제 네트워크 호출 없음) |
 | [`test_positions_ledger.py`](test_positions_ledger.py) | `tools/positions_ledger.py` — 원장 표 파싱 |
 | [`test_portfolio_dashboard.py`](test_portfolio_dashboard.py) | `tools/portfolio_dashboard.py` — 집계 로직, 부분 실패 처리 (`market_data.get_quote`를 모킹, 실제 네트워크 호출 없음) |
-| [`test_mcp_server.py`](test_mcp_server.py) | `tools/mcp_server.py` — 두 세대 프로토콜 핸드셰이크, 도구 목록 고정(읽기 전용 주석), 도구별 결과가 직접 함수 호출·CLI와 같은지, 인자 검증, `reports/` 밖 경로 거부, stdout 오염 방지, 실제 서브프로세스 end-to-end (`market_data`를 모킹, 실제 네트워크 호출 없음) |
-| [`test_backtest.py`](test_backtest.py) | `tools/backtest.py` — 진입/청산(손절·목표·타임아웃·데이터 종료)·다중 티커 집계 로직 (손으로 만든 고정 가격 시계열, 실제 네트워크 호출 없음) |
+| [`test_mcp_server.py`](test_mcp_server.py) | `tools/mcp_server.py` — 두 세대 프로토콜 핸드셰이크, 도구 목록 고정(읽기 전용 주석), 도구별 결과가 직접 함수 호출·CLI와 같은지(백테스트 도구의 거래 목록 생략·상한 포함), 인자 검증, `reports/` 밖 경로 거부, stdout 오염 방지, 실제 서브프로세스 end-to-end (`market_data`를 모킹, 실제 네트워크 호출 없음) |
+| [`test_backtest.py`](test_backtest.py) | `tools/backtest.py` — 진입/청산(손절·목표·타임아웃·데이터 종료)·다중 티커 집계 로직, CLI와 MCP가 공유하는 `run_backtest`/`run_walk_forward` 진입점 (손으로 만든 고정 가격 시계열, 실제 네트워크 호출 없음) |
 
 개별 실행:
 

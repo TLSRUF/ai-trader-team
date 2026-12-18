@@ -46,6 +46,13 @@ import market_data
 from cli_utils import force_utf8_stdio
 from trading_rigor import exact
 
+# 2023~2025년 10종목/20종목 두 유니버스에서 교차 검증된 튜닝 기본값 (reports/2026-08-23-backtest-
+# comparison.md 참고). CLI 인자 기본값과 run_backtest() 기본값이 어긋나지 않도록 한 곳에 둔다.
+DEFAULT_SMA_WINDOW = "10"
+DEFAULT_STOP_PCT = "3"
+DEFAULT_TARGET_R_MULTIPLE = "3"
+DEFAULT_MAX_HOLD_DAYS = "120"
+
 
 def simulate_trend_strategy(
     closes: list[dict],
@@ -416,6 +423,79 @@ def walk_forward(
     }
 
 
+def _require_tickers(tickers) -> list[str]:
+    if not isinstance(tickers, list):
+        raise ValueError("tickers는 티커 문자열 배열이어야 합니다.")
+    if not tickers:
+        raise ValueError("최소 1개 이상의 티커가 필요합니다.")
+    return tickers
+
+
+def run_backtest(
+    tickers: list[str],
+    start: str,
+    end: str,
+    sma_window=DEFAULT_SMA_WINDOW,
+    stop_pct=DEFAULT_STOP_PCT,
+    target_r_multiple=DEFAULT_TARGET_R_MULTIPLE,
+    max_hold_days=DEFAULT_MAX_HOLD_DAYS,
+    risk_pct_per_trade="1",
+    friction_pct="0",
+    max_heat_pct=None,
+) -> dict:
+    """티커별 시세를 조회해 추세추종 백테스트를 실행하고 하나의 계좌 단위로 집계한다.
+
+    CLI `run`과 MCP `backtest_run`이 공유하는 진입점이다 — "시세 조회 → 티커별 시뮬레이션 →
+    `aggregate_results`" 흐름을 `main()`에서 떼어내, 호출하는 쪽마다 같은 조립을 되풀이하지
+    않게 한다. 반환값은 `aggregate_results`와 같다.
+    """
+    tickers = _require_tickers(tickers)
+    trades_by_ticker = {}
+    for ticker in tickers:
+        closes = market_data.get_history(ticker, start, end)
+        trades_by_ticker[ticker] = simulate_trend_strategy(
+            closes,
+            sma_window=sma_window,
+            stop_pct=stop_pct,
+            target_r_multiple=target_r_multiple,
+            max_hold_days=max_hold_days,
+            friction_pct=friction_pct,
+        )
+    return aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
+
+
+def run_walk_forward(
+    tickers: list[str],
+    start: str,
+    end: str,
+    window_months=12,
+    step_months=6,
+    risk_pct_per_trade="1",
+    friction_pct="0",
+    max_heat_pct=None,
+    param_grid=None,
+) -> dict:
+    """티커별 시세를 한 번 조회해 워크포워드 검증을 실행한다 (CLI `walk-forward`·MCP 공유 진입점).
+
+    `param_grid`는 시세를 조회하기 *전에* 검증한다 — 잘못된 그리드 때문에 네트워크 조회를
+    헛되이 하지 않도록 한다. None이면 `DEFAULT_WALK_FORWARD_PARAM_GRID`를 쓴다.
+    """
+    tickers = _require_tickers(tickers)
+    grid = _validate_param_grid(param_grid) if param_grid is not None else None
+    histories = {ticker: market_data.get_history(ticker, start, end) for ticker in tickers}
+    return walk_forward(
+        histories,
+        start,
+        end,
+        window_months=window_months,
+        step_months=step_months,
+        risk_pct_per_trade=risk_pct_per_trade,
+        friction_pct=friction_pct,
+        max_heat_pct=max_heat_pct,
+        param_grid=grid,
+    )
+
+
 def _print_json(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -435,10 +515,10 @@ def main(argv: list[str] | None = None) -> int:
     # 기본값은 2023~2025년, 10종목/20종목 두 유니버스에서 교차 검증된 튜닝값이다
     # (reports/2026-08-23-backtest-comparison.md 참고). 최초 기본값(20/5/2/60)보다
     # 세 연도 모두 일관되게 우수했다 — 특정 연도에만 맞춘 과적합이 아님을 확인했다.
-    p_run.add_argument("--sma-window", type=str, default="10", help="이동평균 기간(거래일), 기본 10")
-    p_run.add_argument("--stop-pct", type=str, default="3", help="손절 폭(%, 진입가 대비), 기본 3")
-    p_run.add_argument("--target-r", type=str, default="3", help="목표 R-멀티플, 기본 3")
-    p_run.add_argument("--max-hold-days", type=str, default="120", help="최대 보유일, 기본 120")
+    p_run.add_argument("--sma-window", type=str, default=DEFAULT_SMA_WINDOW, help="이동평균 기간(거래일), 기본 10")
+    p_run.add_argument("--stop-pct", type=str, default=DEFAULT_STOP_PCT, help="손절 폭(%, 진입가 대비), 기본 3")
+    p_run.add_argument("--target-r", type=str, default=DEFAULT_TARGET_R_MULTIPLE, help="목표 R-멀티플, 기본 3")
+    p_run.add_argument("--max-hold-days", type=str, default=DEFAULT_MAX_HOLD_DAYS, help="최대 보유일, 기본 120")
     p_run.add_argument("--risk-pct", type=str, default="1", help="거래당 계좌 리스크 비율(%), 기본 1")
     p_run.add_argument(
         "--friction-pct", type=str, default="0", help="거래 왕복 비용(수수료+슬리피지 근사, %), 기본 0(무마찰)"
@@ -478,28 +558,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             tickers = json.loads(args.tickers) if args.tickers else [args.ticker]
-            if not tickers:
-                raise ValueError("최소 1개 이상의 티커가 필요합니다.")
-            trades_by_ticker = {}
-            for ticker in tickers:
-                closes = market_data.get_history(ticker, args.start, args.end)
-                trades_by_ticker[ticker] = simulate_trend_strategy(
-                    closes,
-                    sma_window=args.sma_window,
-                    stop_pct=args.stop_pct,
-                    target_r_multiple=args.target_r,
-                    max_hold_days=args.max_hold_days,
-                    friction_pct=args.friction_pct,
-                )
-            result = aggregate_results(trades_by_ticker, args.risk_pct, args.max_heat_pct)
+            result = run_backtest(
+                tickers,
+                args.start,
+                args.end,
+                sma_window=args.sma_window,
+                stop_pct=args.stop_pct,
+                target_r_multiple=args.target_r,
+                max_hold_days=args.max_hold_days,
+                risk_pct_per_trade=args.risk_pct,
+                friction_pct=args.friction_pct,
+                max_heat_pct=args.max_heat_pct,
+            )
         elif args.command == "walk-forward":
             tickers = json.loads(args.tickers) if args.tickers else [args.ticker]
-            if not tickers:
-                raise ValueError("최소 1개 이상의 티커가 필요합니다.")
-            histories = {ticker: market_data.get_history(ticker, args.start, args.end) for ticker in tickers}
-            param_grid = _validate_param_grid(json.loads(args.param_grid)) if args.param_grid else None
-            result = walk_forward(
-                histories,
+            param_grid = json.loads(args.param_grid) if args.param_grid else None
+            result = run_walk_forward(
+                tickers,
                 args.start,
                 args.end,
                 window_months=args.window_months,

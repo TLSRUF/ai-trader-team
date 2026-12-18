@@ -40,7 +40,8 @@ Report Layer  (reports/)  ← 원장·산출물 — 스킬 실행 간 상태를 
 - 예외적으로 `tools/backtest.py`는 대응하는 스킬이 없는 독립 도구다 — Skill/Agent
   Layer의 4-agent 정성적 판단을 재현하지 않고, 그 판단에서 결정론적으로 표현 가능한
   부분(추세추종 진입·고정%손절·고정 R:R 목표가)만 떼어내 과거 데이터로 검증한다.
-  자세한 사용법은 [`tools/README.md`](../tools/README.md) 참고.
+  자세한 사용법은 [`tools/README.md`](../tools/README.md) 참고. 백테스트 결과가 우연이 아닌지는
+  `tools/backtest_stats.py`(Probabilistic·Deflated Sharpe)가 판정해 `significance`로 함께 내놓는다.
 - `tools/mcp_server.py`는 위 계산·조회 도구를 읽기 전용 MCP 서버(stdio)로 노출하는 얇은 어댑터다.
   새 계산 로직 없이 기존 함수를 그대로 호출하므로 Tool Layer의 또 다른 입구일 뿐이고, Skill/Agent
   Layer는 여전히 Claude Code에 의존한다 — 즉 다른 MCP 클라이언트는 계산 계층만 얻는다.

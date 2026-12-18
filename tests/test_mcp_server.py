@@ -26,6 +26,7 @@ TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 
 import backtest  # noqa: E402
+import backtest_stats  # noqa: E402
 import market_data  # noqa: E402
 import mcp_server  # noqa: E402
 import trading_rigor  # noqa: E402
@@ -49,6 +50,7 @@ VALID_CALLS: dict[str, dict] = {
     "realized_pnl": {"entry": "100", "stop": "95", "target": "115", "exit_price": "110"},
     "unrealized_pnl": {"entry": "100", "stop": "95", "target": "115", "current_price": "108"},
     "correlation": {"series_a": ["1", "2", "3", "4", "5"], "series_b": ["2", "3", "5", "4", "6"]},
+    "assess_edge": {"r_multiples": ["3", "-1", "-1", "2.5", "-1", "3", "-1", "-1", "2", "1.5"]},
     "portfolio_heat": {"risk_pcts": ["1", "1.5", "2"]},
     "quote": {"ticker": "AAPL"},
     "history": {"ticker": "AAPL", "start": "2024-01-01", "end": "2024-02-01"},
@@ -65,6 +67,7 @@ EXPECTED_TOOLS = (
     "realized_pnl",
     "unrealized_pnl",
     "correlation",
+    "assess_edge",
     "portfolio_heat",
     "quote",
     "history",
@@ -761,6 +764,58 @@ class TestBacktestTools(unittest.TestCase):
         for name in ("backtest_run", "backtest_walk_forward"):
             with self.subTest(tool=name):
                 self.assertIn("정성적 판단을 재현하지 않", listing[name])
+
+
+class TestAssessEdgeTool(unittest.TestCase):
+    R = [3.0] * 40 + [-1.0] * 60
+
+    def test_matches_direct_call(self):
+        reply = call_tool("assess_edge", {"r_multiples": [str(r) for r in self.R]})
+        self.assertEqual(tool_json(reply), backtest_stats.assess_r_multiples(self.R))
+
+    def test_n_trials_changes_the_verdict(self):
+        one = tool_json(call_tool("assess_edge", {"r_multiples": self.R, "n_trials": 1}))
+        many = tool_json(call_tool("assess_edge", {"r_multiples": self.R, "n_trials": 500}))
+        self.assertEqual((one["verdict"], many["verdict"]), ("significant", "no_evidence"))
+
+    def test_insufficient_data_is_data_not_error(self):
+        self.assertEqual(tool_json(call_tool("assess_edge", {"r_multiples": ["1", "-1"]}))["status"], "insufficient_data")
+
+    def test_invalid_inputs_are_tool_errors(self):
+        self.assertIn("r_multiples[1]", tool_error_text(call_tool("assess_edge", {"r_multiples": ["1", "x", "2", "3", "4"]})))
+        self.assertIn("n_trials", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "n_trials": 0})))
+        self.assertIn("n_trials", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "n_trials": 1.5})))
+        self.assertIn("필수 인자 'r_multiples'", tool_error_text(call_tool("assess_edge", {})))
+
+    def test_description_states_the_interpretation_limits(self):
+        listing = {t["name"]: t["description"] for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
+        for phrase in ("n_trials", "연환산", "독립"):
+            self.assertIn(phrase, listing["assess_edge"])
+
+
+class TestBacktestSignificanceThroughMcp(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(market_data, "get_history", side_effect=lambda *_a, **_k: _wavy_series())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_run_result_includes_significance_and_honors_n_trials(self):
+        args = {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}
+        one = tool_json(call_tool("backtest_run", args))
+        many = tool_json(call_tool("backtest_run", {**args, "n_trials": 64}))
+        self.assertEqual(one["significance"]["n_trials"], 1)
+        self.assertEqual(many["significance"]["n_trials"], 64)
+        direct = backtest.run_backtest(["AAPL"], "2022-01-01", "2023-07-01", n_trials=64)
+        self.assertEqual(many["significance"], direct["significance"])
+
+    def test_invalid_n_trials_is_a_tool_error(self):
+        args = {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}
+        self.assertIn("n_trials", tool_error_text(call_tool("backtest_run", {**args, "n_trials": 0})))
+
+    def test_walk_forward_result_includes_selection_check(self):
+        result = tool_json(call_tool("backtest_walk_forward", {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}))
+        self.assertIn("in_sample_selection_check", result["windows"][0])
+        self.assertIn("significance", result["overall_out_of_sample"])
 
 
 class TestReadOnlyGuarantee(_TempRepo):

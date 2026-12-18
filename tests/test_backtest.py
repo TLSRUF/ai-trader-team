@@ -300,7 +300,10 @@ class TestRunBacktestAndRunWalkForward(unittest.TestCase):
         manual = aggregate_results(
             {t: simulate_trend_strategy(closes, "10", "3", "3", "120", "0.1") for t in ("AAA", "BBB")}, "1", None
         )
+        # 기존 출력 키는 그대로이고, 우연 여부를 따지는 significance 블록만 더해진다.
+        significance = result.pop("significance")
         self.assertEqual(result, manual)
+        self.assertEqual(significance, backtest.backtest_stats.assess_r_multiples([t["r_multiple"] for t in manual["trades"]]))
         self.assertEqual([c.args for c in mock_history.call_args_list], [("AAA", "2024-01-01", "2024-08-01"), ("BBB", "2024-01-01", "2024-08-01")])
 
     def test_run_backtest_defaults_match_the_tuned_cli_defaults(self):
@@ -345,6 +348,112 @@ class TestRunBacktestAndRunWalkForward(unittest.TestCase):
             code = backtest.main(["run", "--tickers", '"AAPL"', "--start", "2024-01-01", "--end", "2024-06-01"])
         self.assertEqual(code, 1)
         self.assertIn("티커 문자열 배열", stderr.getvalue())
+
+
+def _wavy_closes(n_days: int, start_date: str = "2022-01-01") -> list[dict]:
+    """진입 신호가 여러 번 나오도록 사인파를 얹은 결정론적 가격 시계열."""
+    import math
+    from datetime import date, timedelta
+
+    first = date.fromisoformat(start_date)
+    return [
+        {"date": (first + timedelta(days=i)).isoformat(), "close": f"{100 + 10 * math.sin(i / 6) + i * 0.05:.2f}"}
+        for i in range(n_days)
+    ]
+
+
+class TestSignificanceIntegration(unittest.TestCase):
+    """백테스트 결과에 "우연이 아닌가"를 따지는 significance가 붙는지 (다중검정 보정, backtest_stats 연동)."""
+
+    def setUp(self):
+        patcher = patch("backtest.market_data.get_history", side_effect=lambda *_a, **_k: _wavy_closes(900))
+        self.mock_history = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_run_adds_significance_computed_from_the_accepted_trades(self):
+        result = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01")
+        self.assertGreater(result["n_trades"], 5)
+        expected = backtest.backtest_stats.assess_r_multiples([t["r_multiple"] for t in result["trades"]])
+        self.assertEqual(result["significance"], expected)
+        self.assertEqual(result["significance"]["status"], "ok")
+        self.assertEqual(result["significance"]["n_trials"], 1)
+
+    def test_existing_output_keys_are_unchanged_and_trades_stay_last(self):
+        result = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01")
+        self.assertEqual(
+            list(result), ["n_trades", "wins", "win_rate_pct", "total_return_pct", "skipped_for_heat_limit", "significance", "trades"]
+        )
+
+    def test_n_trials_deflates_the_probability(self):
+        one = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01")["significance"]
+        many = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01", n_trials=64)["significance"]
+        self.assertEqual(many["n_trials"], 64)
+        self.assertEqual(one["psr_vs_zero"], many["psr_vs_zero"])
+        self.assertLessEqual(float(many["deflated_probability"]), float(one["deflated_probability"]))
+        self.assertGreater(float(many["benchmark_sharpe"]), 0)
+
+    def test_heat_limit_changes_which_trades_are_assessed(self):
+        free = backtest.run_backtest(["AAA", "BBB", "CCC"], "2022-01-01", "2024-06-01")
+        limited = backtest.run_backtest(["AAA", "BBB", "CCC"], "2022-01-01", "2024-06-01", max_heat_pct="1")
+        self.assertGreater(limited["skipped_for_heat_limit"], 0)
+        self.assertEqual(limited["significance"]["n_trades"], limited["n_trades"])
+        self.assertLess(limited["n_trades"], free["n_trades"])
+
+    def test_invalid_n_trials_is_rejected_before_fetching(self):
+        for bad in (0, -1, 1.5, True, "3"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01", n_trials=bad)
+        self.mock_history.assert_not_called()
+
+    def test_cli_n_trials_flag(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = backtest.main(["run", "--ticker", "AAA", "--start", "2022-01-01", "--end", "2024-06-01", "--n-trials", "16"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["significance"]["n_trials"], 16)
+
+    def test_cli_rejects_invalid_n_trials(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = backtest.main(["run", "--ticker", "AAA", "--start", "2022-01-01", "--end", "2024-06-01", "--n-trials", "0"])
+        self.assertEqual(code, 1)
+        self.mock_history.assert_not_called()
+
+    def test_walk_forward_reports_selection_check_per_window_and_overall_significance(self):
+        result = backtest.run_walk_forward(["AAA", "BBB"], "2022-01-01", "2024-06-01")
+        self.assertGreaterEqual(len(result["windows"]), 2)
+        for w in result["windows"]:
+            check = w["in_sample_selection_check"]
+            self.assertEqual(check["n_trials"], len(DEFAULT_WALK_FORWARD_PARAM_GRID))
+            if check["status"] == "ok":
+                self.assertIn(check["verdict"], ("no_evidence", "promising", "significant"))
+                self.assertGreaterEqual(float(check["expected_max_sharpe_if_no_edge"]), 0)
+        self.assertEqual(result["overall_out_of_sample"]["significance"]["n_trials"], 1)  # out-of-sample에는 선택이 없다
+        self.assertEqual(result["overall_out_of_sample"]["significance"]["n_trades"], result["overall_out_of_sample"]["n_trades"])
+
+    def test_walk_forward_single_combo_grid_has_one_trial(self):
+        grid = [{"sma_window": "5", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "30"}]
+        result = backtest.run_walk_forward(["AAA"], "2022-01-01", "2024-06-01", param_grid=grid)
+        for w in result["windows"]:
+            self.assertEqual(w["in_sample_selection_check"]["n_trials"], 1)
+            if w["in_sample_selection_check"]["status"] == "ok":
+                self.assertEqual(w["in_sample_selection_check"]["expected_max_sharpe_if_no_edge"], "0.000")
+
+    def test_selection_check_marks_flat_data_as_insufficient(self):
+        self.mock_history.side_effect = lambda *_a, **_k: _closes([100] * 900, start_date="2022-01-01")
+        result = backtest.run_walk_forward(["AAA"], "2022-01-01", "2024-06-01")
+        for w in result["windows"]:
+            self.assertEqual(w["in_sample_selection_check"]["status"], "insufficient_data")
+            self.assertEqual(w["in_sample_selection_check"]["n_trials"], len(DEFAULT_WALK_FORWARD_PARAM_GRID))
+            self.assertIn("reason", w["in_sample_selection_check"])
+        self.assertEqual(result["overall_out_of_sample"]["significance"]["status"], "insufficient_data")
+
+    def test_selection_check_uses_the_whole_grid_for_the_trial_spread(self):
+        # 같은 거래라도 시행들 Sharpe가 넓게 퍼져 있으면 기대 최대 Sharpe가 커져 확률이 낮아진다.
+        trades = [{"r_multiple": str(r)} for r in [3, -1, -1, 3, -1, 2, -1, 3, -1, -1, 3, -1]]
+        tight = backtest._selection_check(trades, [0.30, 0.31, 0.29, 0.30])
+        wide = backtest._selection_check(trades, [0.30, -0.6, 0.9, -0.3])
+        self.assertLess(float(wide["deflated_probability"]), float(tight["deflated_probability"]))
+        self.assertGreater(float(wide["expected_max_sharpe_if_no_edge"]), float(tight["expected_max_sharpe_if_no_edge"]))
 
 
 class TestMainDecimalExceptionHandling(unittest.TestCase):

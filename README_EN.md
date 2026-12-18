@@ -120,6 +120,12 @@ Even in the 2022 bear market, the strategy's drawdown was about half the index's
 outperforms the S&P 500 in each of the other three years. See `reports/2026-08-26-performance-vs-sp500.md`
 for full methodology, data sources, and limitations.
 
+**We also tested whether these results could be luck** (`reports/2026-12-18-backtest-significance.md`,
+written in Korean). The 2023–2025 profits are not explained by chance even if the parameters were
+picked from thousands of combinations. But 2022 — the one year not used for tuning — only shows
+"lost less than the index"; there is no statistical evidence of a positive expectancy per trade, so
+the claim that the strategy works in bear markets is weakly supported.
+
 ## Sample output
 
 `/trade-team` runs four perspective sub-agents in parallel and synthesizes them into a single report, like this (excerpted from [reports/examples/trade-team-example.md](reports/examples/trade-team-example.md) — this is example data, not real; do not use it for actual investment decisions):

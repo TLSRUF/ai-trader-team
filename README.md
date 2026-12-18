@@ -71,6 +71,16 @@ Claude Code에서 이 저장소를 열면 `/screen`, `/trade-team`, `/position-r
 
 **권장 흐름**: `/screen`으로 후보를 거르고 → Pass한 종목만 `/trade-team`으로 심층 분석해서 진입 판단하고 → 진입 후에는 `/position-review`로 테제 드리프트를 주기적으로 점검하고 `/portfolio`로 실시간 손익을 확인하며 → 청산 후에는 `/post-mortem`으로 회고합니다. 보유 포지션과 관심 종목은 각각 `reports/positions.md`, `reports/watchlist.md`에 원장으로 남아 다음 실행 때 자동으로 조회됩니다.
 
+### 다른 MCP 클라이언트에서 쓰기
+
+`tools/`의 계산·조회 도구(포지션 사이징·켈리·R-멀티플·포트폴리오 히트·시세 조회 등)는 읽기 전용 MCP 서버(`tools/mcp_server.py`)로도 노출됩니다. Cursor·Codex·Claude Desktop 같은 MCP 클라이언트에서도 같은 결정론적 계산을 쓸 수 있습니다. 표준 라이브러리만으로 구현했고, 주문 실행·파일 쓰기 기능은 없습니다.
+
+```bash
+claude mcp add ai-trader-team -- python /절대/경로/ai-trader-team/tools/mcp_server.py
+```
+
+다른 클라이언트용 설정과 노출 도구 목록은 [tools/README.md](tools/README.md#mcp-서버-mcp_serverpy)를 참고하세요. 이 서버가 여는 것은 Tool 계층뿐입니다 — `/trade-team` 같은 4관점 워크플로우는 여전히 Claude Code가 필요합니다.
+
 ## 백테스트 (`tools/backtest.py`)
 
 4-agent 정성적 판단(위 스킬들)과는 별도로, 이 프로젝트가 이미 갖춘 결정론적 규칙만 떼어낸

@@ -71,6 +71,16 @@ pip install -r requirements.txt   # 实时/历史行情查询（market_data.py�
 
 **推荐流程**：先用 `/screen` 筛选候选 → 仅对通过筛选的标的用 `/trade-team` 深度分析并做出进场判断 → 进场后用 `/position-review` 定期检查论点漂移，并用 `/portfolio` 查看实时盈亏 → 平仓后用 `/post-mortem` 复盘。持仓与关注列表分别记录在 `reports/positions.md`、`reports/watchlist.md` 的台账中，下次执行时会自动读取。
 
+### 在其他 MCP 客户端中使用
+
+`tools/` 中的计算与查询工具（仓位计算、凯利公式、R 倍数、组合风险敞口、行情查询等）也以只读 MCP 服务器（`tools/mcp_server.py`）的形式提供，Cursor、Codex、Claude Desktop 等 MCP 客户端也能使用同样的确定性计算。仅依赖标准库实现，没有下单或写文件的功能。
+
+```bash
+claude mcp add ai-trader-team -- python /绝对路径/ai-trader-team/tools/mcp_server.py
+```
+
+其他客户端的配置与所提供的工具列表见 [tools/README.md](../../../tools/README.md#mcp-서버-mcp_serverpy)（韩文）。该服务器只开放 Tool 层 —— `/trade-team` 这类四视角工作流仍需要 Claude Code。
+
 ## 回测（`tools/backtest.py`）
 
 与上述 4-agent 定性判断（各 Skill）分开，这是把本项目已有的确定性规则单独抽出来、用历史数据验证的工具。**它不重现 LLM 的定性判断** —— 因为每个时间点的新闻与背景无法还原到过去。它验证的是「均线上穿突破 + 固定比例止损 + 固定盈亏比目标价」这一近似策略，在不同资产类别、不同周期下的稳健性。

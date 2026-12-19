@@ -261,6 +261,17 @@ def _r_values(trades: list[dict]) -> list[float]:
     return [float(t["r_multiple"]) for t in trades]
 
 
+def _significance_by_month(trades: list[dict], n_trials: int = 1) -> dict:
+    """거래를 청산 월별로 묶어 평균 R을 한 관측으로 다시 판정한다 — 거래 독립 가정을 덜어낸 보수적 검정.
+
+    같은 달에 여러 종목이 함께 움직인 거래는 독립이 아니라 `significance`(거래 단위)가 낙관적일 수 있어서
+    함께 낸다. 두 판정이 갈리면 보수적인 쪽(보통 이 값)을 본다.
+    """
+    return backtest_stats.assess_clustered(
+        _r_values(trades), [t["exit_date"][:7] for t in trades], n_trials=n_trials, grouping="청산 월"
+    )
+
+
 def _selection_check(best_trades: list[dict], trial_sharpes: list[float]) -> dict:
     """그리드에서 고른 in-sample 최고 조합이 "우연히 가장 잘 나온 것"으로 설명되는 정도를 요약한다.
 
@@ -449,6 +460,7 @@ def walk_forward(
             "skipped_for_heat_limit": overall["skipped_for_heat_limit"],
             # out-of-sample 거래에는 파라미터 선택에 쓰인 데이터가 섞여 있지 않으므로 n_trials=1이 맞다.
             "significance": backtest_stats.assess_r_multiples(_r_values(overall["trades"])),
+            "significance_by_month": _significance_by_month(overall["trades"]),
         },
     }
 
@@ -479,7 +491,8 @@ def run_backtest(
     CLI `run`과 MCP `backtest_run`이 공유하는 진입점이다 — "시세 조회 → 티커별 시뮬레이션 →
     `aggregate_results`" 흐름을 `main()`에서 떼어내, 호출하는 쪽마다 같은 조립을 되풀이하지
     않게 한다. 반환값은 `aggregate_results`에 이 성과가 우연이 아닌지 따지는 `significance`
-    블록(`backtest_stats.assess_r_multiples`)을 더한 것이다.
+    블록(`backtest_stats.assess_r_multiples`, 거래 독립 가정)과 `significance_by_month` 블록(거래를 청산 월별로
+    묶어 독립 가정을 덜어낸 더 보수적인 검정)을 더한 것이다.
 
     Args:
         n_trials: 이 파라미터를 고르기까지 탐색한 조합 수. 1이면 파라미터를 이 데이터를 보기 전에
@@ -501,6 +514,7 @@ def run_backtest(
     result = aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
     trades = result.pop("trades")  # 긴 거래 목록은 출력 맨 끝에 두려고 잠시 뺐다가 다시 붙인다
     result["significance"] = backtest_stats.assess_r_multiples(_r_values(trades), n_trials=n_trials)
+    result["significance_by_month"] = _significance_by_month(trades, n_trials=n_trials)
     result["trades"] = trades
     return result
 

@@ -79,6 +79,13 @@ def validate_n_trials(n_trials) -> int:
     return n_trials
 
 
+def validate_extra_trials(extra_trials) -> int:
+    """`extra_trials`(Sharpe 기록이 없는 이전 시행 수)가 0 이상의 정수인지 확인한다 (불리언 거부)."""
+    if isinstance(extra_trials, bool) or not isinstance(extra_trials, int) or extra_trials < 0:
+        raise ValueError("extra_trials는 0 이상의 정수여야 합니다.")
+    return extra_trials
+
+
 def sample_moments(values: list[float]) -> dict:
     """평균, 표준편차(n-1), 왜도, 첨도(정규분포=3)를 계산한다.
 
@@ -215,7 +222,7 @@ def _to_floats(values, label: str) -> list[float]:
     return out
 
 
-def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> dict:
+def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None, extra_trials: int = 0) -> dict:
     """거래별 R-멀티플로 "이 성과가 우연이 아닌가"를 판정한다.
 
     Args:
@@ -226,6 +233,9 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
             시행 간 Sharpe 산포를 이 값에서 직접 추정한다(walk-forward의 그리드 탐색처럼 실제 시행
             결과를 알 때). 생략하면 "모든 시행이 엣지 0"인 귀무가설 하에서의 표준오차 `1/√(T-1)`을
             산포로 가정한다.
+        extra_trials: `trial_sharpes`와 함께만 쓴다. 이번에 Sharpe를 기록한 시행 외에, 같은 데이터로 이미
+            탐색했지만 Sharpe가 남아 있지 않은 이전 시행 수(누적 탐색). 시행 수는 `len(trial_sharpes) +
+            extra_trials`가 되고, 이전 시행도 이번 그리드와 같은 산포를 가진다고 가정한다.
 
     Returns:
         거래가 `MIN_TRADES` 미만이거나 분산이 0이면 `status: "insufficient_data"`. 그 외에는
@@ -237,9 +247,12 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
         sharpes = _to_floats(trial_sharpes, "trial_sharpes")
         if not sharpes:
             raise ValueError("trial_sharpes는 비어 있을 수 없습니다.")
-        n_trials = len(sharpes)
+        validate_extra_trials(extra_trials)
+        n_trials = len(sharpes) + extra_trials
     else:
         sharpes = None
+        if extra_trials != 0:
+            raise ValueError("extra_trials는 trial_sharpes와 함께만 쓸 수 있습니다 (시행 수만 알면 n_trials에 합계를 넘기세요).")
         validate_n_trials(n_trials)
 
     notes = [
@@ -247,10 +260,12 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
         "거래들이 서로 독립이라고 가정합니다. 동시 보유·같은 장세의 거래는 상관돼 있어 실제 유효 표본은 더 작을 수 있고, 그만큼 아래 확률은 낙관적입니다. "
         "독립 가정을 덜어낸 값은 assess_clustered(백테스트 결과의 significance_by_month)를 함께 보세요.",
     ]
-    return _assess(values, n_trials, sharpes, _TRADE_UNIT, notes)
+    return _assess(values, n_trials, sharpes, _TRADE_UNIT, notes, extra_trials=extra_trials)
 
 
-def _assess(values: list[float], n_trials: int, sharpes: list[float] | None, unit: _Unit, notes: list[str]) -> dict:
+def _assess(
+    values: list[float], n_trials: int, sharpes: list[float] | None, unit: _Unit, notes: list[str], extra_trials: int = 0
+) -> dict:
     """검증된 관측값 배열을 판정하는 코어. `notes`에는 단위별 설명을 담아 오고, 시행 수 관련 설명은 여기서 덧붙인다."""
     if n_trials == 1:
         notes.append(
@@ -283,9 +298,15 @@ def _assess(values: list[float], n_trials: int, sharpes: list[float] | None, uni
         }
 
     sr = m["mean"] / m["std"]
-    if sharpes is not None:
+    if sharpes is not None and len(sharpes) < 2 and extra_trials > 0:
+        # 실측 시행이 1개뿐이라 산포를 알 수 없다. 0으로 두면 이전 시행이 있어도 보정이 사라지므로 귀무가설 기준으로 대신한다.
+        sr_std = 1 / math.sqrt(n - 1)
+        sr_std_basis = f"귀무가설 하 표준오차 1/√(T-1) (가정) — Sharpe를 실측한 시행이 {len(sharpes)}개뿐이라 산포를 알 수 없음"
+    elif sharpes is not None:
         sr_std = statistics.stdev(sharpes) if len(sharpes) >= 2 else 0.0
         sr_std_basis = "시행들의 Sharpe 표준편차 (실측)"
+        if extra_trials > 0:
+            sr_std_basis += f" — Sharpe 기록이 없는 이전 시행 {extra_trials}개도 같은 산포로 가정"
     else:
         sr_std = 1 / math.sqrt(n - 1)
         sr_std_basis = "귀무가설 하 표준오차 1/√(T-1) (가정)"

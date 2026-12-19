@@ -75,6 +75,11 @@ python tools/backtest_stats.py assess --r-multiples '[3, -1, -1, 2.5, -1, 3, -1,
 python tools/backtest_stats.py assess --r-multiples '[3, -1, -1, 2.5, -1, 3]' \
     --groups '["2024-01", "2024-01", "2024-02", "2024-02", "2024-03", "2024-03"]'
 
+# 파라미터 스윕 — 조합 전체를 돌려 순위를 매기고 시행 수를 기록, 1위의 유의성(DSR)까지 계산
+python tools/backtest.py sweep --tickers '["AAPL", "MSFT", "NVDA"]' \
+    --start 2023-01-01 --end 2025-12-31 --friction-pct 0.1 \
+    --grid-ranges '{"sma_window": ["10", "20", "30"], "stop_pct": ["3", "5"]}' --prior-trials 0
+
 # 동시 보유 포지션 자본 제약 (포트폴리오 히트 한도)
 python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
     --start 2024-01-01 --end 2025-01-01 --max-heat-pct 6
@@ -98,6 +103,13 @@ python tools/backtest.py walk-forward --tickers '["AAPL", "MSFT", "NVDA"]' \
 - **종합 판정** — `no_evidence`(우연과 구분되지 않음) / `promising`(가능성은 있으나 불충분: 확률 80~95% 또는 거래 30건 미만) / `significant`(95% 이상). 거래가 5건 미만이거나 모든 R이 같으면 `insufficient_data`로 계산하지 않습니다.
 
 해석할 때 알아둘 점: ① 거래 단위 Sharpe는 연환산 Sharpe와 **비교할 수 없습니다**. ② `significance`는 거래들이 서로 독립이라고 가정하므로, 같은 시기에 여러 종목이 함께 움직인 결과에는 확률이 낙관적입니다. `significance_by_month`는 거래를 **청산 월별로 묶어 월 평균 R을 한 관측으로** 다시 검정해 이 가정을 덜어낸 값입니다 — 표본이 월 수로 줄어 더 보수적이므로(월 묶음이 30개 미만이면 `significance`가 높아도 "유의"로 올리지 않음) **두 판정이 갈리면 보수적인 쪽을 보세요**. 묶음 평균은 월별 거래 수로 가중하지 않고, 월 간 독립은 여전히 가정합니다. 다른 기준(분기 등)으로 묶으려면 `assess_clustered`(Python) / `assess --groups`(CLI) / `assess_edge`의 `groups`(MCP)에 라벨을 넘기세요. ③ `n_trials`는 시행이 서로 독립이라는 근사라 파라미터 변형처럼 상관된 시행에는 보수적이고, DSR은 원래 엄격한 기준이라 탈락이 "엣지 없음"의 증명은 아닙니다. ④ `walk-forward`의 `in_sample_selection_check`는 그리드 전체의 Sharpe 산포로 구한 진단일 뿐 out-of-sample 성과의 예측치가 아닙니다. 실제 적용 결과와 한계는 `reports/2026-12-18-backtest-significance.md`를 참고하세요.
+
+**파라미터 스윕과 시행 수 기록** — 튜닝은 조합 수만큼 "운 좋은 것을 고를 기회"를 늘리므로, 몇 개를 돌렸는지가 다중검정 보정의 핵심 입력인데 임시 스크립트로 돌리면 그 수가 남지 않습니다. `sweep`은 조합 전체(`--param-grid` 명시 목록 또는 `--grid-ranges` 축별 값의 곱, 생략하면 기본 16개)를 한 구간에서 돌려 순위(`total_return_pct` 기준)를 매기고 다음을 출력합니다.
+
+- **`n_trials`와 `record`** — 이번 조합 수에 `--prior-trials`(같은 데이터로 이미 탐색한 수, 누적)를 더한 시행 수와, 그것을 장부에 옮겨 적을 한 줄. 장부는 [`reports/tuning-log.md`](../reports/tuning-log.md)입니다.
+- **`best.significance`** — 1위 조합의 Deflated Sharpe. 시행들의 Sharpe 산포를 **실측**해서 "엣지 0인 전략을 이만큼 시도해도 나올 최고 Sharpe"(`benchmark_sharpe`)와 비교합니다. `best.significance_by_month`는 같은 시행 수로 계산한 월 단위 묶음 검정입니다.
+
+주의: 같은 구간에서 고른 파라미터의 성과는 **in-sample**입니다. 선택에 쓰이지 않은 구간(`walk-forward`의 out-of-sample 등)에서 따로 검증하세요. `--grid-ranges`에서 생략한 축은 기본값 하나로 고정되고, 조합은 최대 2,000개(MCP는 64개)입니다. 시세는 티커당 한 번만 조회합니다.
 
 > ⚠️ **`backtest.py`는 AI Trader Team의 4-agent 정성적 판단(`agents/*.md`)을 재현하지 않습니다.** 그 판단은 매번 LLM이 웹검색으로 그 시점의 최신 데이터를 확인하는 구조라, 과거 특정 시점의 시장/뉴스 상황을 재현해서 "그때 이 AI가 어떻게 판단했을지"를 기계적으로 재실행하는 건 불가능합니다(과거 데이터 재현 불가, 매 시점 LLM 재실행 비용도 비현실적). 대신 이 프로젝트가 갖춘 결정론적 규칙(`position-size`/`risk-reward`가 표현하는 방식)만 떼어낸 근사 전략입니다 — 결과를 해석할 때 이 한계를 항상 함께 고려하세요.
 
@@ -155,6 +167,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"position_s
 | `history` | `market_data.py history` | 인터넷 필요 |
 | `portfolio_dashboard` | `portfolio_dashboard.py` | 인터넷 필요, `positions_file` 생략 시 `reports/positions.md` |
 | `backtest_run` | `backtest.py run` | 인터넷 필요, 티커 최대 30개, 거래 목록은 기본 생략 (아래 설명), `n_trials`로 탐색한 조합 수 전달 |
+| `backtest_sweep` | `backtest.py sweep` | 인터넷 필요, 티커 최대 30개, `param_grid` 최대 64개 조합, `prior_trials`로 누적 시행 수 전달 |
 | `backtest_walk_forward` | `backtest.py walk-forward` | 인터넷 필요, 티커 최대 30개, `param_grid` 최대 64개 조합 |
 
 사용상 알아둘 점:

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from decimal import Decimal, DecimalException
 
@@ -341,6 +342,62 @@ def _validate_param_grid(param_grid) -> list[dict[str, str]]:
     return param_grid
 
 
+# 조합이 폭증해 시세 조회·시뮬레이션이 끝나지 않는 것을 막는 상한 (축 값 목록의 곱이 의도치 않게 커지는 실수 방지).
+MAX_SWEEP_COMBOS = 2000
+DEFAULT_SWEEP_TOP = 10
+_PARAM_DEFAULTS = {
+    "sma_window": DEFAULT_SMA_WINDOW,
+    "stop_pct": DEFAULT_STOP_PCT,
+    "target_r_multiple": DEFAULT_TARGET_R_MULTIPLE,
+    "max_hold_days": DEFAULT_MAX_HOLD_DAYS,
+}
+
+
+def _check_sweep_size(grid: list) -> None:
+    if len(grid) > MAX_SWEEP_COMBOS:
+        raise ValueError(f"스윕 조합은 최대 {MAX_SWEEP_COMBOS}개까지 허용됩니다 (받은 개수: {len(grid)}).")
+
+
+def expand_grid(ranges) -> list[dict[str, str]]:
+    """축별 값 목록의 곱(데카르트 곱)으로 파라미터 조합 목록을 만든다.
+
+    `{"sma_window": ["10", "20", "50"], "stop_pct": ["3", "5"]}`는 3×2=6개 조합이 된다. 생략한 축은
+    기본값 하나로 고정된다(`run`의 기본값과 같다). 값은 숫자 또는 숫자 문자열이다. 곱의 크기가
+    `MAX_SWEEP_COMBOS`를 넘으면 조합을 만들기 전에 거부한다.
+    """
+    if not isinstance(ranges, dict) or not ranges:
+        raise ValueError("--grid-ranges는 비어 있지 않은 JSON 객체여야 합니다.")
+    unknown = sorted(set(ranges) - set(_PARAM_GRID_KEYS))
+    if unknown:
+        raise ValueError(f"--grid-ranges에 알 수 없는 키가 있습니다: {unknown} (허용: {sorted(_PARAM_GRID_KEYS)})")
+    axes: list[list[str]] = []
+    for key in _PARAM_GRID_KEYS:
+        values = ranges.get(key, [_PARAM_DEFAULTS[key]])
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"--grid-ranges[{key!r}]는 비어 있지 않은 배열이어야 합니다.")
+        cleaned: list[str] = []
+        for v in values:
+            try:
+                valid = not isinstance(v, bool) and exact(v).is_finite()
+            except ValueError:
+                valid = False  # exact가 던지는 메시지에는 어느 축인지가 없어서 아래에서 축 이름과 함께 다시 알린다
+            if not valid:
+                raise ValueError(f"--grid-ranges[{key!r}]에 유효한 숫자가 아닌 값이 있습니다: {v!r}")
+            cleaned.append(str(v))
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError(f"--grid-ranges[{key!r}]에 중복된 값이 있습니다 (같은 조합을 두 번 세면 시행 수가 부풀려집니다): {cleaned}")
+        axes.append(cleaned)
+    size = 1
+    for axis in axes:
+        size *= len(axis)
+    if size > MAX_SWEEP_COMBOS:
+        raise ValueError(f"스윕 조합은 최대 {MAX_SWEEP_COMBOS}개까지 허용됩니다 (받은 개수: {size}).")
+    grids: list[dict[str, str]] = [{}]
+    for key, axis in zip(_PARAM_GRID_KEYS, axes, strict=True):
+        grids = [{**g, key: value} for g in grids for value in axis]
+    return grids
+
+
 def walk_forward(
     histories: dict[str, list[dict]],
     start: str,
@@ -551,6 +608,152 @@ def run_walk_forward(
     )
 
 
+def sweep(
+    histories: dict[str, list[dict]],
+    start: str,
+    end: str,
+    risk_pct_per_trade="1",
+    friction_pct="0",
+    max_heat_pct=None,
+    param_grid=None,
+    prior_trials=0,
+    top=DEFAULT_SWEEP_TOP,
+) -> dict:
+    """파라미터 조합 전체를 한 구간에서 백테스트해 순위를 매기고, **시행 수를 출력에 기록**한다.
+
+    튜닝에서 몇 개 조합을 돌렸는지는 다중검정 보정(DSR)의 핵심 입력인데 임시 스크립트로 스윕하면 그 수가
+    어디에도 남지 않는다. 이 함수는 조합 수를 그대로 `n_trials`로 기록하고, 1위 조합의 `significance`를
+    **시행들의 Sharpe 산포를 실측해서** 계산한다(`significance` 안의 `benchmark_sharpe`가 "엣지 0인 전략을
+    이만큼 시도해도 나올 최고 Sharpe"). 같은 데이터로 이미 한 탐색이 있으면 `prior_trials`로 누적한다.
+
+    순위 기준은 walk-forward의 선택 기준과 같은 `total_return_pct`다. 같은 구간에서 고른 파라미터의 성과는
+    in-sample이므로, 선택에 쓰이지 않은 구간에서의 성과(walk-forward의 out-of-sample 등)가 진짜 검증이다.
+
+    Args:
+        histories: {티커: `market_data.get_history()` 반환값} — 티커당 한 번만 조회해 모든 조합이 공유한다.
+        param_grid: 파라미터 조합 리스트. 기본값은 `DEFAULT_WALK_FORWARD_PARAM_GRID`.
+        prior_trials: 같은 데이터로 이미 탐색했지만 Sharpe가 남아 있지 않은 조합 수(누적).
+        top: 출력할 상위 조합 수 (1 이상). 시행 수와 `significance`는 항상 전체 조합 기준이다.
+    """
+    backtest_stats.validate_extra_trials(prior_trials)
+    if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+        raise ValueError("top은 1 이상의 정수여야 합니다.")
+    grid = param_grid or DEFAULT_WALK_FORWARD_PARAM_GRID
+    _check_sweep_size(grid)
+
+    runs: list[dict] = []
+    for params in grid:
+        trades_by_ticker = {
+            ticker: simulate_trend_strategy(closes, friction_pct=friction_pct, **params) for ticker, closes in histories.items()
+        }
+        agg = aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
+        runs.append({"params": params, "agg": agg, "sharpe": backtest_stats.trade_sharpe(_r_values(agg["trades"]))})
+
+    order = sorted(range(len(runs)), key=lambda i: Decimal(runs[i]["agg"]["total_return_pct"]), reverse=True)  # 동률은 그리드 순서
+    sharpes = [r["sharpe"] for r in runs]
+    best = runs[order[0]]
+    best_trades = best["agg"]["trades"]
+    total_trials = len(runs) + prior_trials
+
+    ranking = [
+        {
+            "rank": rank,
+            "params": runs[i]["params"],
+            "n_trades": runs[i]["agg"]["n_trades"],
+            "win_rate_pct": runs[i]["agg"]["win_rate_pct"],
+            "total_return_pct": runs[i]["agg"]["total_return_pct"],
+            "sharpe_per_trade": f"{runs[i]['sharpe']:.3f}",
+        }
+        for rank, i in enumerate(order[:top], start=1)
+    ]
+    notes = [
+        "순위는 total_return_pct 기준입니다(walk-forward의 선택 기준과 같음). best.significance는 이 순위의 1위를 고른 효과를 "
+        "시행들의 Sharpe 산포로 보정한 값입니다.",
+        "같은 구간에서 고른 파라미터의 성과는 in-sample입니다. 선택에 쓰이지 않은 구간(walk-forward의 out-of-sample 등)에서의 성과가 진짜 검증입니다.",
+    ]
+    if prior_trials == 0:
+        notes.append(
+            "이전 탐색이 없다고 가정한 값입니다. 같은 데이터로 이미 탐색한 적이 있으면 --prior-trials로 누적 시행 수를 넘기세요(reports/tuning-log.md 참고)."
+        )
+    else:
+        notes.append(f"이전 시행 {prior_trials}개는 Sharpe가 남아 있지 않아 이번 그리드와 같은 산포를 가졌다고 가정했습니다.")
+
+    return {
+        "period": {"start": start, "end": end},
+        "tickers": list(histories),
+        "n_combos": len(runs),
+        "prior_trials": prior_trials,
+        "n_trials": total_trials,
+        "record": (
+            f"시행 수 {total_trials}개 = 이번 스윕 {len(runs)}개 + 이전 {prior_trials}개 "
+            f"(데이터: {len(histories)}종목, {start}~{end}) — reports/tuning-log.md에 이 줄을 옮겨 적으세요."
+        ),
+        "ranked_by": "total_return_pct",
+        "trial_sharpe_summary": {
+            "min": f"{min(sharpes):.3f}",
+            "median": f"{statistics.median(sharpes):.3f}",
+            "max": f"{max(sharpes):.3f}",
+            "std": f"{statistics.stdev(sharpes):.3f}" if len(sharpes) >= 2 else None,
+        },
+        "ranking": ranking,
+        "ranking_truncated": len(runs) > top,
+        "best": {
+            "params": best["params"],
+            "n_trades": best["agg"]["n_trades"],
+            "total_return_pct": best["agg"]["total_return_pct"],
+            "significance": backtest_stats.assess_r_multiples(
+                _r_values(best_trades), trial_sharpes=sharpes, extra_trials=prior_trials
+            ),
+            "significance_by_month": _significance_by_month(best_trades, n_trials=total_trials),
+        },
+        "notes": notes,
+    }
+
+
+def run_sweep(
+    tickers: list[str],
+    start: str,
+    end: str,
+    risk_pct_per_trade="1",
+    friction_pct="0",
+    max_heat_pct=None,
+    param_grid=None,
+    grid_ranges=None,
+    prior_trials=0,
+    top=DEFAULT_SWEEP_TOP,
+) -> dict:
+    """티커별 시세를 한 번 조회해 파라미터 스윕을 실행한다 (CLI `sweep`·MCP `backtest_sweep` 공유 진입점).
+
+    조합은 `param_grid`(명시 목록) 또는 `grid_ranges`(축별 값 목록의 곱) 중 하나로 준다 — 둘 다 생략하면
+    `DEFAULT_WALK_FORWARD_PARAM_GRID`. 조합·`prior_trials`·`top`은 시세를 조회하기 *전에* 검증한다.
+    """
+    tickers = _require_tickers(tickers)
+    if param_grid is not None and grid_ranges is not None:
+        raise ValueError("--param-grid와 --grid-ranges는 함께 쓸 수 없습니다 (하나만 고르세요).")
+    if grid_ranges is not None:
+        grid = expand_grid(grid_ranges)
+    elif param_grid is not None:
+        grid = _validate_param_grid(param_grid)
+        _check_sweep_size(grid)
+    else:
+        grid = None
+    backtest_stats.validate_extra_trials(prior_trials)
+    if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+        raise ValueError("top은 1 이상의 정수여야 합니다.")
+    histories = {ticker: market_data.get_history(ticker, start, end) for ticker in tickers}
+    return sweep(
+        histories,
+        start,
+        end,
+        risk_pct_per_trade=risk_pct_per_trade,
+        friction_pct=friction_pct,
+        max_heat_pct=max_heat_pct,
+        param_grid=grid,
+        prior_trials=prior_trials,
+        top=top,
+    )
+
+
 def _print_json(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -614,6 +817,40 @@ def main(argv: list[str] | None = None) -> int:
         '예: \'[{"sma_window": "10", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "60"}]\'',
     )
 
+    p_sw = sub.add_parser(
+        "sweep",
+        help="파라미터 조합 전체를 한 구간에서 돌려 순위를 매기고, 시행 수를 기록하며 1위의 유의성(DSR)을 계산한다",
+    )
+    src_sw = p_sw.add_mutually_exclusive_group(required=True)
+    src_sw.add_argument("--ticker", type=str, help="단일 티커")
+    src_sw.add_argument("--tickers", type=str, help='JSON 문자열 배열, 예: \'["AAPL", "MSFT"]\'')
+    p_sw.add_argument("--start", required=True, help="시작일 (YYYY-MM-DD)")
+    p_sw.add_argument("--end", required=True, help="종료일 (YYYY-MM-DD)")
+    p_sw.add_argument("--risk-pct", type=str, default="1", help="거래당 계좌 리스크 비율(%), 기본 1")
+    p_sw.add_argument("--friction-pct", type=str, default="0", help="거래 왕복 비용(%), 기본 0")
+    p_sw.add_argument("--max-heat-pct", type=str, default=None, help="동시 보유 포지션 총 리스크%% 한도")
+    grid_src = p_sw.add_mutually_exclusive_group()
+    grid_src.add_argument(
+        "--param-grid",
+        type=str,
+        default=None,
+        help="파라미터 조합의 JSON 배열 (walk-forward와 같은 형식, 각 원소는 sma_window/stop_pct/target_r_multiple/max_hold_days를 모두 가진 객체)",
+    )
+    grid_src.add_argument(
+        "--grid-ranges",
+        type=str,
+        default=None,
+        help="축별 값 목록의 JSON 객체 — 곱이 조합이 된다. 생략한 축은 기본값 하나로 고정. "
+        '예: \'{"sma_window": ["10", "20", "50"], "stop_pct": ["3", "5", "8"]}\' (3×3=9개 조합). 둘 다 생략하면 기본 16개 조합',
+    )
+    p_sw.add_argument(
+        "--prior-trials",
+        type=int,
+        default=0,
+        help="같은 데이터로 이미 탐색한 조합 수(누적), 기본 0. reports/tuning-log.md의 누적 시행 수를 넣으세요",
+    )
+    p_sw.add_argument("--top", type=int, default=DEFAULT_SWEEP_TOP, help=f"출력할 상위 조합 수, 기본 {DEFAULT_SWEEP_TOP}")
+
     args = parser.parse_args(argv)
 
     try:
@@ -645,6 +882,20 @@ def main(argv: list[str] | None = None) -> int:
                 friction_pct=args.friction_pct,
                 max_heat_pct=args.max_heat_pct,
                 param_grid=param_grid,
+            )
+        elif args.command == "sweep":
+            tickers = json.loads(args.tickers) if args.tickers else [args.ticker]
+            result = run_sweep(
+                tickers,
+                args.start,
+                args.end,
+                risk_pct_per_trade=args.risk_pct,
+                friction_pct=args.friction_pct,
+                max_heat_pct=args.max_heat_pct,
+                param_grid=json.loads(args.param_grid) if args.param_grid else None,
+                grid_ranges=json.loads(args.grid_ranges) if args.grid_ranges else None,
+                prior_trials=args.prior_trials,
+                top=args.top,
             )
         else:  # pragma: no cover - argparse가 이미 검증함
             parser.error(f"알 수 없는 커맨드: {args.command}")

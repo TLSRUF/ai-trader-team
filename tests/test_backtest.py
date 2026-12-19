@@ -13,9 +13,10 @@ import contextlib
 import io
 import json
 import os
+import statistics
 import sys
 import unittest
-from decimal import DecimalException
+from decimal import Decimal, DecimalException
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
@@ -504,6 +505,248 @@ class TestSignificanceIntegration(unittest.TestCase):
         wide = backtest._selection_check(trades, [0.30, -0.6, 0.9, -0.3])
         self.assertLess(float(wide["deflated_probability"]), float(tight["deflated_probability"]))
         self.assertGreater(float(wide["expected_max_sharpe_if_no_edge"]), float(tight["expected_max_sharpe_if_no_edge"]))
+
+
+class TestExpandGrid(unittest.TestCase):
+    def test_cartesian_product_with_defaults_for_omitted_axes(self):
+        grid = backtest.expand_grid({"sma_window": ["10", "20", "50"], "stop_pct": ["3", "5"]})
+        self.assertEqual(len(grid), 6)
+        self.assertEqual(grid[0], {"sma_window": "10", "stop_pct": "3", "target_r_multiple": "3", "max_hold_days": "120"})
+        self.assertEqual({g["sma_window"] for g in grid}, {"10", "20", "50"})
+        self.assertEqual({g["target_r_multiple"] for g in grid}, {"3"})  # 생략한 축은 기본값 고정
+        self.assertEqual({tuple(sorted(g.items())) for g in grid}.__len__(), 6)  # 조합이 모두 다르다
+        # 순서는 결정적이고 키 순서(sma→stop→target→hold) 기준으로 마지막 축이 가장 빨리 변한다.
+        self.assertEqual([g["stop_pct"] for g in grid], ["3", "5", "3", "5", "3", "5"])
+
+    def test_numbers_become_strings_and_all_four_axes_multiply(self):
+        grid = backtest.expand_grid(
+            {"sma_window": [10, 20], "stop_pct": [3.5], "target_r_multiple": ["2", "3"], "max_hold_days": [60, 120, 252]}
+        )
+        self.assertEqual(len(grid), 2 * 1 * 2 * 3)
+        self.assertEqual({g["stop_pct"] for g in grid}, {"3.5"})
+        self.assertTrue(all(isinstance(v, str) for g in grid for v in g.values()))
+        backtest._validate_param_grid(grid)  # 만들어진 조합은 walk-forward와 같은 형식 검증을 통과한다
+
+    def test_single_combination(self):
+        self.assertEqual(
+            backtest.expand_grid({"stop_pct": ["8"]}),
+            [{"sma_window": "10", "stop_pct": "8", "target_r_multiple": "3", "max_hold_days": "120"}],
+        )
+
+    def test_rejects_malformed_ranges(self):
+        cases = [
+            ({}, "비어 있지 않은"),
+            ([], "비어 있지 않은"),
+            ("abc", "비어 있지 않은"),
+            ({"sma": ["10"]}, "알 수 없는 키"),
+            ({"sma_window": []}, "비어 있지 않은 배열"),
+            ({"sma_window": "10"}, "비어 있지 않은 배열"),
+            ({"sma_window": [True]}, "유효한 숫자가 아닌"),
+            ({"sma_window": ["x"]}, "유효한 숫자가 아닌"),
+            ({"sma_window": [float("nan")]}, "유효한 숫자가 아닌"),
+            ({"sma_window": ["10", 10]}, "중복"),
+            ({"stop_pct": ["3", "3.0", "3"]}, "중복"),
+        ]
+        for ranges, message in cases:
+            with self.subTest(ranges=ranges), self.assertRaisesRegex(ValueError, message):
+                backtest.expand_grid(ranges)
+
+    def test_rejects_oversized_product_before_building_it(self):
+        with patch.object(backtest, "MAX_SWEEP_COMBOS", 5):
+            with self.assertRaisesRegex(ValueError, "최대 5개.*받은 개수: 6"):
+                backtest.expand_grid({"sma_window": ["10", "20", "30"], "stop_pct": ["3", "5"]})
+            self.assertEqual(len(backtest.expand_grid({"sma_window": ["10", "20", "30"], "stop_pct": ["3"]})), 3)
+
+
+class TestSweep(unittest.TestCase):
+    GRID = [
+        {"sma_window": "10", "stop_pct": "3", "target_r_multiple": "3", "max_hold_days": "120"},
+        {"sma_window": "5", "stop_pct": "8", "target_r_multiple": "2", "max_hold_days": "30"},
+        {"sma_window": "20", "stop_pct": "5", "target_r_multiple": "2", "max_hold_days": "60"},
+        {"sma_window": "10", "stop_pct": "5", "target_r_multiple": "3", "max_hold_days": "60"},
+    ]
+
+    def setUp(self):
+        data = {"AAA": _wavy_closes(900), "BBB": _wavy_closes(900, "2022-01-20")}
+        patcher = patch("backtest.market_data.get_history", side_effect=lambda t, *_a, **_k: data[t])
+        self.mock_history = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _sweep(self, **kwargs):
+        return backtest.run_sweep(["AAA", "BBB"], "2022-01-01", "2024-06-01", param_grid=self.GRID, **kwargs)
+
+    def _independent_runs(self):
+        """조합마다 run_backtest를 따로 돌려 얻은 결과 — sweep의 내부 계산과 독립적인 기준값."""
+        runs = []
+        for params in self.GRID:
+            r = backtest.run_backtest(
+                ["AAA", "BBB"], "2022-01-01", "2024-06-01",
+                sma_window=params["sma_window"], stop_pct=params["stop_pct"],
+                target_r_multiple=params["target_r_multiple"], max_hold_days=params["max_hold_days"],
+            )
+            runs.append(r)
+        return runs
+
+    def test_records_the_trial_count_and_a_pasteable_record_line(self):
+        result = self._sweep()
+        self.assertEqual((result["n_combos"], result["prior_trials"], result["n_trials"]), (4, 0, 4))
+        self.assertIn("시행 수 4개 = 이번 스윕 4개 + 이전 0개", result["record"])
+        self.assertIn("2종목, 2022-01-01~2024-06-01", result["record"])
+        self.assertIn("reports/tuning-log.md", result["record"])
+        self.assertEqual(result["tickers"], ["AAA", "BBB"])
+        self.assertEqual(result["period"], {"start": "2022-01-01", "end": "2024-06-01"})
+
+    def test_ranking_matches_independent_runs_ordered_by_numeric_return(self):
+        runs = self._independent_runs()
+        result = self._sweep(top=10)
+        returns = [Decimal(r["total_return_pct"]) for r in runs]
+        expected_order = sorted(range(4), key=lambda i: returns[i], reverse=True)
+        self.assertEqual([e["params"] for e in result["ranking"]], [self.GRID[i] for i in expected_order])
+        self.assertEqual([e["rank"] for e in result["ranking"]], [1, 2, 3, 4])
+        for entry, i in zip(result["ranking"], expected_order, strict=True):
+            self.assertEqual(
+                (entry["n_trades"], entry["win_rate_pct"], entry["total_return_pct"]),
+                (runs[i]["n_trades"], runs[i]["win_rate_pct"], runs[i]["total_return_pct"]),
+            )
+        self.assertFalse(result["ranking_truncated"])
+        self.assertEqual(result["ranked_by"], "total_return_pct")
+
+    def test_top_truncates_the_ranking_but_not_the_trial_count(self):
+        result = self._sweep(top=2)
+        self.assertEqual(len(result["ranking"]), 2)
+        self.assertTrue(result["ranking_truncated"])
+        self.assertEqual(result["n_trials"], 4)
+        self.assertEqual(result["best"]["significance"]["n_trials"], 4)
+
+    def test_best_significance_uses_the_measured_sharpe_dispersion_of_every_combo(self):
+        runs = self._independent_runs()
+        sharpes = [backtest.backtest_stats.trade_sharpe([float(t["r_multiple"]) for t in r["trades"]]) for r in runs]
+        result = self._sweep()
+        best_i = max(range(4), key=lambda i: Decimal(runs[i]["total_return_pct"]))
+        best_r = [float(t["r_multiple"]) for t in runs[best_i]["trades"]]
+        expected = backtest.backtest_stats.assess_r_multiples(best_r, trial_sharpes=sharpes)
+        self.assertEqual(result["best"]["significance"], expected)
+        self.assertEqual(result["best"]["params"], self.GRID[best_i])
+        self.assertEqual(result["best"]["total_return_pct"], runs[best_i]["total_return_pct"])
+        self.assertIn("실측", result["best"]["significance"]["trial_sharpe_std_basis"])
+        self.assertEqual(result["best"]["significance_by_month"]["n_trials"], 4)
+        summary = result["trial_sharpe_summary"]
+        self.assertEqual(
+            (summary["min"], summary["median"], summary["max"]),
+            (f"{min(sharpes):.3f}", f"{statistics.median(sharpes):.3f}", f"{max(sharpes):.3f}"),
+        )
+        self.assertEqual(summary["std"], f"{statistics.stdev(sharpes):.3f}")
+
+    def test_prior_trials_accumulate_and_deflate_further(self):
+        fresh = self._sweep()
+        cumulative = self._sweep(prior_trials=96)
+        self.assertEqual((cumulative["n_combos"], cumulative["prior_trials"], cumulative["n_trials"]), (4, 96, 100))
+        self.assertIn("시행 수 100개 = 이번 스윕 4개 + 이전 96개", cumulative["record"])
+        self.assertEqual(cumulative["best"]["significance"]["n_trials"], 100)
+        self.assertEqual(cumulative["best"]["significance_by_month"]["n_trials"], 100)
+        self.assertEqual(cumulative["best"]["significance"]["psr_vs_zero"], fresh["best"]["significance"]["psr_vs_zero"])
+        self.assertLessEqual(
+            float(cumulative["best"]["significance"]["deflated_probability"]), float(fresh["best"]["significance"]["deflated_probability"])
+        )
+        self.assertGreaterEqual(
+            float(cumulative["best"]["significance"]["benchmark_sharpe"]), float(fresh["best"]["significance"]["benchmark_sharpe"])
+        )
+        self.assertIn("96개", " ".join(cumulative["notes"]))
+        self.assertIn("--prior-trials", " ".join(fresh["notes"]))
+        self.assertEqual(cumulative["ranking"], fresh["ranking"])  # 누적은 순위가 아니라 보정만 바꾼다
+
+    def test_single_combo_equals_run_backtest(self):
+        default = {"sma_window": "10", "stop_pct": "3", "target_r_multiple": "3", "max_hold_days": "120"}
+        swept = backtest.run_sweep(["AAA", "BBB"], "2022-01-01", "2024-06-01", param_grid=[default])
+        run = backtest.run_backtest(["AAA", "BBB"], "2022-01-01", "2024-06-01")
+        self.assertEqual((swept["n_trials"], swept["best"]["n_trades"], swept["best"]["total_return_pct"]), (1, run["n_trades"], run["total_return_pct"]))
+        for key in ("psr_vs_zero", "deflated_probability", "benchmark_sharpe", "verdict"):
+            self.assertEqual(swept["best"]["significance"][key], run["significance"][key], key)
+        self.assertIsNone(swept["trial_sharpe_summary"]["std"])
+        self.assertEqual(swept["best"]["significance_by_month"], run["significance_by_month"])
+
+    def test_default_grid_is_the_sixteen_walk_forward_combinations(self):
+        result = backtest.run_sweep(["AAA"], "2022-01-01", "2024-06-01")
+        self.assertEqual((result["n_combos"], result["n_trials"]), (16, 16))
+
+    def test_grid_ranges_expand_into_the_sweep(self):
+        result = backtest.run_sweep(["AAA"], "2022-01-01", "2024-06-01", grid_ranges={"sma_window": ["5", "10", "20"], "stop_pct": ["3", "5"]})
+        self.assertEqual(result["n_combos"], 6)
+        self.assertEqual(result["n_trials"], 6)
+
+    def test_prices_are_fetched_once_per_ticker_regardless_of_combo_count(self):
+        self._sweep()
+        self.assertEqual(self.mock_history.call_count, 2)
+
+    def test_invalid_input_is_rejected_before_any_fetch(self):
+        bad_calls = [
+            {"prior_trials": -1},
+            {"prior_trials": 1.5},
+            {"prior_trials": True},
+            {"top": 0},
+            {"top": True},
+            {"grid_ranges": {"nope": ["1"]}},
+            {"param_grid": [{"sma_window": "10"}]},
+            {"param_grid": self.GRID, "grid_ranges": {"stop_pct": ["3"]}},
+        ]
+        for kwargs in bad_calls:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                backtest.run_sweep(["AAA"], "2022-01-01", "2024-06-01", **{"param_grid": None, **kwargs} if "param_grid" not in kwargs else kwargs)
+        with patch.object(backtest, "MAX_SWEEP_COMBOS", 3), self.assertRaisesRegex(ValueError, "최대 3개"):
+            backtest.run_sweep(["AAA"], "2022-01-01", "2024-06-01", param_grid=self.GRID)
+        with self.assertRaises(ValueError):
+            backtest.run_sweep([], "2022-01-01", "2024-06-01")
+        self.mock_history.assert_not_called()
+
+    def test_every_combination_with_too_few_trades_is_reported_not_crashed(self):
+        self.mock_history.side_effect = lambda *_a, **_k: _closes([100] * 900, start_date="2022-01-01")
+        result = self._sweep()
+        self.assertEqual(result["best"]["significance"]["status"], "insufficient_data")
+        self.assertEqual(result["best"]["significance"]["n_trials"], 4)
+        self.assertEqual(result["n_trials"], 4)
+
+    def test_sweep_can_be_called_directly_with_histories_and_validates_on_its_own(self):
+        # run_sweep 없이 시세를 직접 넘겨 쓰는 호출자도 같은 방어를 받는다.
+        histories = {"AAA": _wavy_closes(900)}
+        result = backtest.sweep(histories, "2022-01-01", "2024-06-01", param_grid=self.GRID, prior_trials=6)
+        self.assertEqual((result["n_combos"], result["n_trials"], result["tickers"]), (4, 10, ["AAA"]))
+        for kwargs in ({"top": 0}, {"top": True}, {"top": 2.0}, {"prior_trials": -1}, {"prior_trials": True}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                backtest.sweep(histories, "2022-01-01", "2024-06-01", param_grid=self.GRID, **kwargs)
+        with patch.object(backtest, "MAX_SWEEP_COMBOS", 3), self.assertRaisesRegex(ValueError, "최대 3개"):
+            backtest.sweep(histories, "2022-01-01", "2024-06-01", param_grid=self.GRID)
+        self.mock_history.assert_not_called()  # 시세를 넘겼으니 조회하지 않는다
+
+    def test_cli_sweep_prints_json_and_honors_options(self):
+        stdout = io.StringIO()
+        argv = [
+            "sweep", "--tickers", '["AAA", "BBB"]', "--start", "2022-01-01", "--end", "2024-06-01",
+            "--grid-ranges", '{"sma_window": ["5", "10"], "stop_pct": ["3", "5"]}', "--prior-trials", "12", "--top", "2", "--friction-pct", "0.1",
+        ]
+        with contextlib.redirect_stdout(stdout):
+            code = backtest.main(argv)
+        self.assertEqual(code, 0)
+        data = json.loads(stdout.getvalue())
+        self.assertEqual((data["n_combos"], data["prior_trials"], data["n_trials"]), (4, 12, 16))
+        self.assertEqual(len(data["ranking"]), 2)
+        self.assertIn("시행 수 16개 = 이번 스윕 4개 + 이전 12개", data["record"])
+
+    def test_cli_sweep_with_param_grid_and_single_ticker(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = backtest.main(["sweep", "--ticker", "AAA", "--start", "2022-01-01", "--end", "2024-06-01", "--param-grid", json.dumps(self.GRID)])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["n_trials"], 4)
+
+    def test_cli_sweep_errors_return_one_and_grid_options_are_exclusive(self):
+        base = ["sweep", "--ticker", "AAA", "--start", "2022-01-01", "--end", "2024-06-01"]
+        for extra in (["--grid-ranges", "not json"], ["--grid-ranges", '{"x": ["1"]}'], ["--prior-trials", "-2"], ["--top", "0"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(backtest.main(base + extra), 1)
+                self.assertIn("오류:", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            backtest.main(base + ["--param-grid", "[]", "--grid-ranges", "{}"])
+        self.mock_history.assert_not_called()
 
 
 class TestMainDecimalExceptionHandling(unittest.TestCase):

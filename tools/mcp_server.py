@@ -401,6 +401,24 @@ def _backtest_walk_forward(a: dict) -> Any:
     return backtest.run_walk_forward(tickers, a["start"], a["end"], **_backtest_kwargs(a, _WALK_FORWARD_ARG_MAP))
 
 
+_SWEEP_ARG_MAP = {
+    "risk_pct": "risk_pct_per_trade",
+    "friction_pct": "friction_pct",
+    "max_heat_pct": "max_heat_pct",
+    "param_grid": "param_grid",
+    "prior_trials": "prior_trials",
+    "top": "top",
+}
+
+
+def _backtest_sweep(a: dict) -> Any:
+    tickers = _require_ticker_limit(a["tickers"])
+    param_grid = a.get("param_grid")
+    if param_grid is not None and len(param_grid) > MAX_PARAM_GRID_SIZE:
+        raise ValueError(f"param_grid는 최대 {MAX_PARAM_GRID_SIZE}개 조합까지 허용됩니다 (받은 개수: {len(param_grid)}).")
+    return backtest.run_sweep(tickers, a["start"], a["end"], **_backtest_kwargs(a, _SWEEP_ARG_MAP))
+
+
 def _num(name: str, description: str, required: bool = True) -> Param:
     return Param(name, "number", description, required)
 
@@ -604,6 +622,35 @@ TOOLS: tuple[Tool, ...] = (
             ),
         ),
         _backtest_walk_forward,
+        open_world=True,
+    ),
+    Tool(
+        "backtest_sweep",
+        "파라미터 스윕과 시행 수 기록",
+        "파라미터 조합 전체를 한 구간에서 백테스트해 순위를 매기고, **탐색한 시행 수(n_trials)를 결과에 기록**하며 1위 조합의 우연 여부를 "
+        "시행들의 Sharpe 산포를 실측한 Deflated Sharpe로 판정한다(best.significance, 청산 월로 묶은 best.significance_by_month). "
+        "⚠️ backtest_run과 같은 기계적 근사 전략이며 4-agent 정성적 판단을 재현하지 않는다. 같은 구간에서 고른 파라미터의 성과는 in-sample이라 "
+        "backtest_walk_forward의 out-of-sample 같은 선택에 쓰이지 않은 구간에서 검증해야 한다. "
+        f"param_grid를 생략하면 기본 {len(backtest.DEFAULT_WALK_FORWARD_PARAM_GRID)}개 조합을 탐색한다. 같은 데이터로 이미 탐색한 적이 있으면 "
+        "prior_trials에 그 수(누적)를 넘겨야 보정이 맞는다 — 결과의 record 줄을 reports/tuning-log.md에 기록하는 용도다. 티커마다 시세를 한 번만 조회한다.",
+        (
+            Param("tickers", "texts", f"티커 배열 (최대 {MAX_BACKTEST_TICKERS}개)"),
+            Param("start", "text", "시작일 YYYY-MM-DD"),
+            Param("end", "text", "종료일 YYYY-MM-DD"),
+            _num("risk_pct", "거래당 계좌 리스크 비율(%), 기본 \"1\"", required=False),
+            _num("friction_pct", "거래 왕복 비용(%), 기본 \"0\"", required=False),
+            _num("max_heat_pct", "동시 보유 포지션 총 리스크% 한도. 생략하면 한도 없음", required=False),
+            Param(
+                "param_grid",
+                "param_grid",
+                f"탐색할 파라미터 조합 배열 (최대 {MAX_PARAM_GRID_SIZE}개). 각 원소는 sma_window·stop_pct·target_r_multiple·"
+                "max_hold_days 키를 모두 가진 객체",
+                required=False,
+            ),
+            Param("prior_trials", "integer", "같은 데이터로 이미 탐색한 조합 수(누적, 0 이상), 기본 0", required=False),
+            Param("top", "integer", f"출력할 상위 조합 수 (1 이상), 기본 {backtest.DEFAULT_SWEEP_TOP}. 시행 수와 유의성은 항상 전체 조합 기준", required=False),
+        ),
+        _backtest_sweep,
         open_world=True,
     ),
 )

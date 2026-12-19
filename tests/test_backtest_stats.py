@@ -343,6 +343,50 @@ class TestAssessWithTrialSharpes(unittest.TestCase):
         a = bs.assess_r_multiples(STRONG_EDGE, n_trials=999, trial_sharpes=[0.3, 0.2])
         self.assertEqual(a["n_trials"], 2)
 
+    def test_extra_trials_add_to_the_count_and_keep_the_measured_dispersion(self):
+        sharpes = [0.30, 0.10, -0.05, 0.22]
+        base = bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=sharpes)
+        more = bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=sharpes, extra_trials=96)
+        self.assertEqual((base["n_trials"], more["n_trials"]), (4, 100))
+        # 손으로: 벤치마크 = E[max of 100 trials], 산포 = 실측 4개 시행의 표준편차
+        self.assertEqual(more["benchmark_sharpe"], f"{bs.expected_max_sharpe(100, statistics.stdev(sharpes)):.3f}")
+        self.assertGreater(float(more["benchmark_sharpe"]), float(base["benchmark_sharpe"]))
+        self.assertLess(float(more["deflated_probability"]), float(base["deflated_probability"]))
+        self.assertEqual(more["psr_vs_zero"], base["psr_vs_zero"])  # 보정 전 확률은 그대로
+        self.assertIn("실측", more["trial_sharpe_std_basis"])
+        self.assertIn("이전 시행 96개도 같은 산포로 가정", more["trial_sharpe_std_basis"])
+        self.assertNotIn("이전 시행", base["trial_sharpe_std_basis"])
+
+    def test_zero_extra_trials_changes_nothing(self):
+        sharpes = [0.30, 0.10, -0.05, 0.22]
+        self.assertEqual(
+            bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=sharpes, extra_trials=0), bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=sharpes)
+        )
+
+    def test_extra_trials_with_a_single_measured_trial_fall_back_to_the_null_dispersion(self):
+        # 실측 시행이 1개뿐이면 산포를 알 수 없다. 0으로 두면 이전 시행이 있어도 보정이 사라지므로 귀무가설 산포로 대신한다.
+        a = bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=[0.3], extra_trials=49)
+        self.assertEqual(a["n_trials"], 50)
+        self.assertEqual(a["benchmark_sharpe"], f"{bs.expected_max_sharpe(50, 1 / math.sqrt(99)):.3f}")
+        self.assertGreater(float(a["benchmark_sharpe"]), 0)
+        self.assertIn("산포를 알 수 없음", a["trial_sharpe_std_basis"])
+        self.assertEqual(bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=[0.3])["benchmark_sharpe"], "0.000")  # 이전 시행이 없으면 보정할 것이 없다
+
+    def test_extra_trials_need_trial_sharpes_and_must_be_a_non_negative_integer(self):
+        with self.assertRaisesRegex(ValueError, "trial_sharpes와 함께만"):
+            bs.assess_r_multiples(STRONG_EDGE, n_trials=5, extra_trials=3)
+        for bad in (-1, 1.5, True, "2", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "extra_trials는 0 이상의 정수"):
+                bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=[0.1, 0.2], extra_trials=bad)
+            with self.subTest(validate=bad), self.assertRaises(ValueError):
+                bs.validate_extra_trials(bad)
+        self.assertEqual(bs.validate_extra_trials(0), 0)
+        self.assertEqual(bs.validate_extra_trials(7), 7)
+
+    def test_extra_trials_apply_to_insufficient_data_counts_too(self):
+        a = bs.assess_r_multiples([1.0, 2.0], trial_sharpes=[0.1, 0.2], extra_trials=8)
+        self.assertEqual((a["status"], a["n_trials"]), ("insufficient_data", 10))
+
     def test_invalid_trial_sharpes(self):
         with self.assertRaisesRegex(ValueError, "비어 있을 수 없습니다"):
             bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=[])

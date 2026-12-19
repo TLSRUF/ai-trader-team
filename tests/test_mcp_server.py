@@ -57,6 +57,7 @@ VALID_CALLS: dict[str, dict] = {
     "portfolio_dashboard": {},
     "backtest_run": {"tickers": ["AAPL"], "start": "2024-01-01", "end": "2024-12-31"},
     "backtest_walk_forward": {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2024-01-01"},
+    "backtest_sweep": {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2024-01-01"},
 }
 
 EXPECTED_TOOLS = (
@@ -74,9 +75,10 @@ EXPECTED_TOOLS = (
     "portfolio_dashboard",
     "backtest_run",
     "backtest_walk_forward",
+    "backtest_sweep",
 )
 
-NETWORK_TOOLS = {"quote", "history", "portfolio_dashboard", "backtest_run", "backtest_walk_forward"}
+NETWORK_TOOLS = {"quote", "history", "portfolio_dashboard", "backtest_run", "backtest_walk_forward", "backtest_sweep"}
 
 
 def _fake_quote(ticker: str) -> dict:
@@ -761,9 +763,77 @@ class TestBacktestTools(unittest.TestCase):
 
     def test_descriptions_state_the_qualitative_judgment_limit(self):
         listing = {t["name"]: t["description"] for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
-        for name in ("backtest_run", "backtest_walk_forward"):
+        for name in ("backtest_run", "backtest_walk_forward", "backtest_sweep"):
             with self.subTest(tool=name):
                 self.assertIn("정성적 판단을 재현하지 않", listing[name])
+
+
+class TestBacktestSweepTool(unittest.TestCase):
+    ARGS = {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}
+    COMBO = {"sma_window": "10", "stop_pct": "3", "target_r_multiple": "3", "max_hold_days": "120"}
+
+    def setUp(self):
+        patcher = patch.object(market_data, "get_history", side_effect=lambda *_a, **_k: _wavy_series())
+        self.mock_history = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_matches_direct_call_and_records_the_trial_count(self):
+        result = tool_json(call_tool("backtest_sweep", self.ARGS))
+        self.assertEqual(result, backtest.run_sweep(["AAPL"], "2022-01-01", "2023-07-01"))
+        self.assertEqual((result["n_combos"], result["n_trials"]), (16, 16))
+        self.assertIn("시행 수 16개", result["record"])
+
+    def test_prior_trials_top_and_grid_are_passed_through(self):
+        grid = [self.COMBO, {**self.COMBO, "sma_window": "20"}, {**self.COMBO, "stop_pct": "5"}]
+        result = tool_json(call_tool("backtest_sweep", {**self.ARGS, "param_grid": grid, "prior_trials": 97, "top": 2, "friction_pct": "0.1"}))
+        direct = backtest.run_sweep(["AAPL"], "2022-01-01", "2023-07-01", param_grid=grid, prior_trials=97, top=2, friction_pct="0.1")
+        self.assertEqual(result, direct)
+        self.assertEqual((result["n_combos"], result["prior_trials"], result["n_trials"], len(result["ranking"])), (3, 97, 100, 2))
+        self.assertEqual(result["best"]["significance"]["n_trials"], 100)
+
+    def test_each_ticker_is_fetched_once(self):
+        tool_json(call_tool("backtest_sweep", {**self.ARGS, "tickers": ["AAPL", "MSFT"]}))
+        self.assertEqual(self.mock_history.call_count, 2)
+
+    def test_grid_size_and_ticker_limits(self):
+        over = tool_error_text(call_tool("backtest_sweep", {**self.ARGS, "param_grid": [self.COMBO] * (mcp_server.MAX_PARAM_GRID_SIZE + 1)}))
+        self.assertIn(f"최대 {mcp_server.MAX_PARAM_GRID_SIZE}개", over)
+        at_limit = tool_json(call_tool("backtest_sweep", {**self.ARGS, "param_grid": [self.COMBO] * mcp_server.MAX_PARAM_GRID_SIZE}))
+        self.assertEqual(at_limit["n_trials"], mcp_server.MAX_PARAM_GRID_SIZE)
+        too_many = {**self.ARGS, "tickers": [f"T{i}" for i in range(mcp_server.MAX_BACKTEST_TICKERS + 1)]}
+        self.assertIn("최대", tool_error_text(call_tool("backtest_sweep", too_many)))
+
+    def test_invalid_inputs_are_tool_errors_raised_before_any_fetch(self):
+        self.mock_history.reset_mock()
+        cases = [
+            ({"prior_trials": -1}, "extra_trials"),
+            ({"prior_trials": 1.5}, "prior_trials"),
+            ({"top": 0}, "top"),
+            ({"top": 1.5}, "top"),
+            ({"param_grid": []}, "비어 있지 않은"),
+            ({"param_grid": [{"sma_window": "10"}]}, "키를 정확히"),
+            ({"param_grid": "x"}, "객체 배열"),
+        ]
+        for extra, message in cases:
+            with self.subTest(extra=extra):
+                self.assertIn(message, tool_error_text(call_tool("backtest_sweep", {**self.ARGS, **extra})))
+        self.assertIn("필수 인자", tool_error_text(call_tool("backtest_sweep", {"tickers": ["AAPL"]})))
+        self.mock_history.assert_not_called()
+
+    def test_history_failure_is_a_tool_error(self):
+        self.mock_history.side_effect = ValueError("'AAPL'의 시세를 찾을 수 없습니다.")
+        self.assertIn("시세를 찾을 수 없습니다", tool_error_text(call_tool("backtest_sweep", self.ARGS)))
+
+    def test_schema_and_description(self):
+        listing = {t["name"]: t for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
+        tool = listing["backtest_sweep"]
+        props = tool["inputSchema"]["properties"]
+        self.assertEqual((props["prior_trials"]["type"], props["top"]["type"]), ("integer", "integer"))
+        self.assertEqual(tool["inputSchema"]["required"], ["tickers", "start", "end"])
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertTrue(tool["annotations"]["openWorldHint"])
+        for phrase in ("n_trials", "prior_trials", "reports/tuning-log.md", "in-sample", "out-of-sample"):
+            self.assertIn(phrase, tool["description"])
 
 
 class TestAssessEdgeTool(unittest.TestCase):

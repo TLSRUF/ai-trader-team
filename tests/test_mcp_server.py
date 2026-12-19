@@ -787,10 +787,29 @@ class TestAssessEdgeTool(unittest.TestCase):
         self.assertIn("n_trials", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "n_trials": 1.5})))
         self.assertIn("필수 인자 'r_multiples'", tool_error_text(call_tool("assess_edge", {})))
 
+    def test_groups_add_the_clustered_assessment(self):
+        groups = [f"2024-{1 + i // 5:02d}" for i in range(100)]
+        data = tool_json(call_tool("assess_edge", {"r_multiples": self.R, "groups": groups, "n_trials": 4}))
+        self.assertEqual(data["clustered"], backtest_stats.assess_clustered(self.R, groups, n_trials=4))
+        self.assertEqual({k: v for k, v in data.items() if k != "clustered"}, backtest_stats.assess_r_multiples(self.R, n_trials=4))
+        self.assertEqual(data["clustered"]["n_groups"], 20)
+
+    def test_without_groups_the_result_has_no_clustered_key(self):
+        self.assertNotIn("clustered", tool_json(call_tool("assess_edge", {"r_multiples": self.R})))
+
+    def test_invalid_groups_are_tool_errors(self):
+        short = tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "groups": ["a", "b"]}))
+        self.assertIn("길이가 같아야", short)
+        self.assertIn("groups", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "groups": [1, 2, 3]})))  # 문자열 배열이 아님
+        self.assertIn("groups", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "groups": "2024-01"})))
+        self.assertIn("비어 있습니다", tool_error_text(call_tool("assess_edge", {"r_multiples": self.R, "groups": [""] * 100})))
+
     def test_description_states_the_interpretation_limits(self):
         listing = {t["name"]: t["description"] for t in tool_result(mcp_server.handle_message(request("tools/list")))["tools"]}
-        for phrase in ("n_trials", "연환산", "독립"):
+        for phrase in ("n_trials", "연환산", "독립", "groups", "clustered"):
             self.assertIn(phrase, listing["assess_edge"])
+        self.assertIn("significance_by_month", listing["backtest_run"])
+        self.assertIn("significance_by_month", listing["backtest_walk_forward"])
 
 
 class TestBacktestSignificanceThroughMcp(unittest.TestCase):
@@ -805,6 +824,8 @@ class TestBacktestSignificanceThroughMcp(unittest.TestCase):
         many = tool_json(call_tool("backtest_run", {**args, "n_trials": 64}))
         self.assertEqual(one["significance"]["n_trials"], 1)
         self.assertEqual(many["significance"]["n_trials"], 64)
+        self.assertEqual(many["significance_by_month"]["n_trials"], 64)
+        self.assertEqual(many["significance_by_month"]["grouping"], "청산 월")
         direct = backtest.run_backtest(["AAPL"], "2022-01-01", "2023-07-01", n_trials=64)
         self.assertEqual(many["significance"], direct["significance"])
 
@@ -816,6 +837,7 @@ class TestBacktestSignificanceThroughMcp(unittest.TestCase):
         result = tool_json(call_tool("backtest_walk_forward", {"tickers": ["AAPL"], "start": "2022-01-01", "end": "2023-07-01"}))
         self.assertIn("in_sample_selection_check", result["windows"][0])
         self.assertIn("significance", result["overall_out_of_sample"])
+        self.assertIn("significance_by_month", result["overall_out_of_sample"])
 
 
 class TestReadOnlyGuarantee(_TempRepo):

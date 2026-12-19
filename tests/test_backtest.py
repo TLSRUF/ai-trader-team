@@ -300,9 +300,11 @@ class TestRunBacktestAndRunWalkForward(unittest.TestCase):
         manual = aggregate_results(
             {t: simulate_trend_strategy(closes, "10", "3", "3", "120", "0.1") for t in ("AAA", "BBB")}, "1", None
         )
-        # 기존 출력 키는 그대로이고, 우연 여부를 따지는 significance 블록만 더해진다.
+        # 기존 출력 키는 그대로이고, 우연 여부를 따지는 significance 블록들만 더해진다.
         significance = result.pop("significance")
+        by_month = result.pop("significance_by_month")
         self.assertEqual(result, manual)
+        self.assertEqual(by_month["grouping"], "청산 월")
         self.assertEqual(significance, backtest.backtest_stats.assess_r_multiples([t["r_multiple"] for t in manual["trades"]]))
         self.assertEqual([c.args for c in mock_history.call_args_list], [("AAA", "2024-01-01", "2024-08-01"), ("BBB", "2024-01-01", "2024-08-01")])
 
@@ -381,8 +383,56 @@ class TestSignificanceIntegration(unittest.TestCase):
     def test_existing_output_keys_are_unchanged_and_trades_stay_last(self):
         result = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01")
         self.assertEqual(
-            list(result), ["n_trades", "wins", "win_rate_pct", "total_return_pct", "skipped_for_heat_limit", "significance", "trades"]
+            list(result),
+            [
+                "n_trades",
+                "wins",
+                "win_rate_pct",
+                "total_return_pct",
+                "skipped_for_heat_limit",
+                "significance",
+                "significance_by_month",
+                "trades",
+            ],
         )
+
+    def test_run_adds_month_clustered_significance_from_exit_months(self):
+        result = backtest.run_backtest(["AAA", "BBB"], "2022-01-01", "2024-06-01")
+        by_month = result["significance_by_month"]
+        trades = result["trades"]
+        expected = backtest.backtest_stats.assess_clustered(
+            [t["r_multiple"] for t in trades], [t["exit_date"][:7] for t in trades], grouping="청산 월"
+        )
+        self.assertEqual(by_month, expected)
+        self.assertEqual(by_month["n_trades"], result["n_trades"])
+        self.assertEqual(by_month["n_groups"], len({t["exit_date"][:7] for t in trades}))
+        self.assertLess(by_month["n_groups"], by_month["n_trades"])  # 같은 달 거래는 하나로 묶인다
+        self.assertIn("min_groups_for_95pct", by_month)
+
+    def test_n_trials_is_passed_to_the_month_clustered_block_too(self):
+        by_month = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01", n_trials=64)["significance_by_month"]
+        self.assertEqual(by_month["n_trials"], 64)
+        self.assertGreater(float(by_month["benchmark_sharpe"]), 0)
+
+    def test_month_clustered_block_is_insufficient_when_trades_fall_in_few_months(self):
+        # 거래는 충분해도 청산 월이 5개 미만이면 월 묶음 검정은 계산하지 않는다 — 예외 없이 이유와 함께 표시.
+        trades = [{"r_multiple": str(r), "exit_date": f"2024-0{1 + i % 3}-15"} for i, r in enumerate([2, -1, 3, -1, 2, -1, 1, -1, 2, -1])]
+        by_month = backtest._significance_by_month(trades)
+        self.assertEqual((by_month["status"], by_month["n_trades"], by_month["n_groups"]), ("insufficient_data", 10, 3))
+        self.assertIn("묶음이 5개 미만", by_month["reason"])
+        self.assertEqual(by_month["grouping"], "청산 월")
+        self.assertEqual(backtest.backtest_stats.assess_r_multiples([t["r_multiple"] for t in trades])["status"], "ok")  # 거래 단위는 계산됨
+
+    def test_month_clustered_block_for_no_trades(self):
+        by_month = backtest._significance_by_month([])
+        self.assertEqual((by_month["status"], by_month["n_trades"], by_month["n_groups"]), ("insufficient_data", 0, 0))
+
+    def test_walk_forward_overall_has_month_clustered_significance(self):
+        result = backtest.run_walk_forward(["AAA", "BBB"], "2022-01-01", "2024-06-01")
+        overall = result["overall_out_of_sample"]
+        self.assertEqual(overall["significance_by_month"]["grouping"], "청산 월")
+        self.assertEqual(overall["significance_by_month"]["n_trades"], overall["n_trades"])
+        self.assertEqual(overall["significance_by_month"]["n_trials"], 1)
 
     def test_n_trials_deflates_the_probability(self):
         one = backtest.run_backtest(["AAA"], "2022-01-01", "2024-06-01")["significance"]

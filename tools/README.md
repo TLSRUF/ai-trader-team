@@ -20,7 +20,7 @@
 | [`cli_utils.py`](cli_utils.py) | Windows 콘솔 UTF-8 인코딩 강제 등, 모든 CLI 스크립트가 공유하는 최소 유틸 (`trading_rigor.py`·`market_data.py`·`portfolio_dashboard.py`·`backtest.py`가 공유) |
 | [`portfolio_dashboard.py`](portfolio_dashboard.py) | 보유 포지션 전체의 실시간 시세·미실현 손익·포트폴리오 히트를 한 번에 계산 (`market_data.py` + `trading_rigor.py` 조합, 순수 집계라 LLM 판단 없음) |
 | [`backtest.py`](backtest.py) | 기계적 추세추종 전략(SMA 상향 돌파 진입 + 고정% 손절 + 고정 R:R 목표가)을 과거 데이터로 시뮬레이션. **주의**: AI Trader Team의 4-agent 정성적 판단을 재현하지 않는다 — 아래 설명 참고 |
-| [`backtest_stats.py`](backtest_stats.py) | 백테스트 성과가 "우연이 아닌가"를 따지는 통계 모듈 — 거래 단위 Sharpe, Probabilistic·Deflated Sharpe Ratio(여러 조합 중 최고를 고른 효과 보정), 최소 거래 수. 표준 라이브러리만 사용하며 `backtest.py`가 결과의 `significance`로 자동 호출한다 — 아래 "성과의 통계적 유의성" 참고 |
+| [`backtest_stats.py`](backtest_stats.py) | 백테스트 성과가 "우연이 아닌가"를 따지는 통계 모듈 — 거래 단위 Sharpe, Probabilistic·Deflated Sharpe Ratio(여러 조합 중 최고를 고른 효과 보정), 최소 거래 수. 표준 라이브러리만 사용하며 `backtest.py`가 결과의 `significance`·`significance_by_month`로 자동 호출한다 — 아래 "성과의 통계적 유의성" 참고 |
 | [`mcp_server.py`](mcp_server.py) | 위 계산·조회 도구를 읽기 전용 MCP 서버(stdio)로 노출해 Cursor·Codex·Claude Desktop 같은 클라이언트에서도 쓰게 한다. 표준 라이브러리만 사용, 새 계산 로직 없음 — 아래 "MCP 서버" 절 참고 |
 
 ```bash
@@ -71,6 +71,10 @@ python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
 # 거래별 R-멀티플만으로 유의성 판정
 python tools/backtest_stats.py assess --r-multiples '[3, -1, -1, 2.5, -1, 3, -1, -1, 2, 1.5]' --n-trials 16
 
+# 거래별 묶음 라벨(청산 월 등)을 주면 독립 가정을 덜어낸 묶음 단위 검정(clustered)도 함께 낸다
+python tools/backtest_stats.py assess --r-multiples '[3, -1, -1, 2.5, -1, 3]' \
+    --groups '["2024-01", "2024-01", "2024-02", "2024-02", "2024-03", "2024-03"]'
+
 # 동시 보유 포지션 자본 제약 (포트폴리오 히트 한도)
 python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
     --start 2024-01-01 --end 2025-01-01 --max-heat-pct 6
@@ -87,13 +91,13 @@ python tools/backtest.py walk-forward --tickers '["AAPL", "MSFT", "NVDA"]' \
 
 `walk-forward` 서브커맨드는 전체 기간에 파라미터를 맞춘 뒤 같은 기간으로 검증하는 과최적화(hindsight)를 피하기 위한 롤링 검증입니다. `--window-months`(in-sample, 기본 12) 구간에서 파라미터 그리드서치로 `total_return_pct`가 가장 높은 조합을 고르고, 그 파라미터를 한 번도 보지 않은 다음 `--step-months`(out-of-sample·롤링 스텝, 기본 6) 구간에 그대로 적용한 뒤 한 스텝씩 밀어가며 반복합니다. 기본 탐색 그리드(16개 조합, `sma_window` 10/20 × `stop_pct` 3/5 × `target_r` 2/3 × `max_hold_days` 60/120)는 `--param-grid`로 JSON 배열을 직접 넘겨 자산군별로 바꿀 수 있습니다(각 원소는 `sma_window`/`stop_pct`/`target_r_multiple`/`max_hold_days` 키를 정확히 가진 객체). 크립토 등 다른 자산군에 그대로 적용했을 때의 실제 검증 사례는 `reports/2026-08-23-backtest-crypto-extension.md`를 참고하세요 — 같은 전략이 자산군을 넘어 일반화되지 않는다는 결론입니다.
 
-**성과의 통계적 유의성** — `run`의 출력에는 `significance` 블록이 붙고, `walk-forward`에는 윈도우별 `in_sample_selection_check`와 전체 out-of-sample의 `significance`가 붙습니다(기존 출력 키는 그대로이고 키만 추가됩니다). 총수익률이 높아도 "여러 조합 중 운 좋은 것을 골랐다"로 설명될 수 있어서, 거래별 R-멀티플로 다음을 계산합니다.
+**성과의 통계적 유의성** — `run`의 출력에는 `significance`와 `significance_by_month` 블록이 붙고, `walk-forward`에는 윈도우별 `in_sample_selection_check`와 전체 out-of-sample의 `significance`·`significance_by_month`가 붙습니다(기존 출력 키는 그대로이고 키만 추가됩니다). 총수익률이 높아도 "여러 조합 중 운 좋은 것을 골랐다"로 설명될 수 있어서, 거래별 R-멀티플로 다음을 계산합니다.
 
 - **Probabilistic Sharpe Ratio(PSR)** — 진짜 Sharpe가 0보다 클 확률. 표본 크기와 수익 분포의 왜도·첨도(손실이 가끔 크게 나는 정도)를 반영합니다.
 - **Deflated Sharpe Ratio(DSR)** — `n_trials`개를 시도해 최고를 골랐다면 엣지가 없어도 나올 법한 Sharpe(기대 최대 Sharpe)를 넘는지 따진 확률. `--n-trials`(MCP는 `n_trials`)에 이 파라미터를 고르기까지 **탐색한 조합 수**를 넘기세요. 기본 1은 "파라미터를 이 데이터를 보기 전에 정했다"는 가정이라, 튜닝했다면 그대로 두면 결과가 낙관적입니다.
 - **종합 판정** — `no_evidence`(우연과 구분되지 않음) / `promising`(가능성은 있으나 불충분: 확률 80~95% 또는 거래 30건 미만) / `significant`(95% 이상). 거래가 5건 미만이거나 모든 R이 같으면 `insufficient_data`로 계산하지 않습니다.
 
-해석할 때 알아둘 점: ① 거래 단위 Sharpe는 연환산 Sharpe와 **비교할 수 없습니다**. ② 거래들이 서로 독립이라고 가정하므로, 같은 시기에 여러 종목이 함께 움직인 결과에는 확률이 낙관적입니다. ③ `n_trials`는 시행이 서로 독립이라는 근사라 파라미터 변형처럼 상관된 시행에는 보수적이고, DSR은 원래 엄격한 기준이라 탈락이 "엣지 없음"의 증명은 아닙니다. ④ `walk-forward`의 `in_sample_selection_check`는 그리드 전체의 Sharpe 산포로 구한 진단일 뿐 out-of-sample 성과의 예측치가 아닙니다. 실제 적용 결과와 한계는 `reports/2026-12-18-backtest-significance.md`를 참고하세요.
+해석할 때 알아둘 점: ① 거래 단위 Sharpe는 연환산 Sharpe와 **비교할 수 없습니다**. ② `significance`는 거래들이 서로 독립이라고 가정하므로, 같은 시기에 여러 종목이 함께 움직인 결과에는 확률이 낙관적입니다. `significance_by_month`는 거래를 **청산 월별로 묶어 월 평균 R을 한 관측으로** 다시 검정해 이 가정을 덜어낸 값입니다 — 표본이 월 수로 줄어 더 보수적이므로(월 묶음이 30개 미만이면 `significance`가 높아도 "유의"로 올리지 않음) **두 판정이 갈리면 보수적인 쪽을 보세요**. 묶음 평균은 월별 거래 수로 가중하지 않고, 월 간 독립은 여전히 가정합니다. 다른 기준(분기 등)으로 묶으려면 `assess_clustered`(Python) / `assess --groups`(CLI) / `assess_edge`의 `groups`(MCP)에 라벨을 넘기세요. ③ `n_trials`는 시행이 서로 독립이라는 근사라 파라미터 변형처럼 상관된 시행에는 보수적이고, DSR은 원래 엄격한 기준이라 탈락이 "엣지 없음"의 증명은 아닙니다. ④ `walk-forward`의 `in_sample_selection_check`는 그리드 전체의 Sharpe 산포로 구한 진단일 뿐 out-of-sample 성과의 예측치가 아닙니다. 실제 적용 결과와 한계는 `reports/2026-12-18-backtest-significance.md`를 참고하세요.
 
 > ⚠️ **`backtest.py`는 AI Trader Team의 4-agent 정성적 판단(`agents/*.md`)을 재현하지 않습니다.** 그 판단은 매번 LLM이 웹검색으로 그 시점의 최신 데이터를 확인하는 구조라, 과거 특정 시점의 시장/뉴스 상황을 재현해서 "그때 이 AI가 어떻게 판단했을지"를 기계적으로 재실행하는 건 불가능합니다(과거 데이터 재현 불가, 매 시점 LLM 재실행 비용도 비현실적). 대신 이 프로젝트가 갖춘 결정론적 규칙(`position-size`/`risk-reward`가 표현하는 방식)만 떼어낸 근사 전략입니다 — 결과를 해석할 때 이 한계를 항상 함께 고려하세요.
 
@@ -145,7 +149,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"position_s
 | `realized_pnl` | `trading_rigor.py realized-pnl` | |
 | `unrealized_pnl` | `trading_rigor.py unrealized-pnl` | |
 | `correlation` | `trading_rigor.py correlation` | |
-| `assess_edge` | `backtest_stats.py assess` | 거래별 R-멀티플의 통계적 유의성(PSR·DSR) 판정, `n_trials`에 탐색한 조합 수 |
+| `assess_edge` | `backtest_stats.py assess` | 거래별 R-멀티플의 통계적 유의성(PSR·DSR) 판정, `n_trials`에 탐색한 조합 수, `groups`로 묶음 라벨을 주면 묶음 단위 검정(`clustered`)도 반환 |
 | `portfolio_heat` | `trading_rigor.py portfolio-heat` | `risk_pcts`(직접 입력) 또는 `positions_file`(원장) 중 정확히 하나 |
 | `quote` | `market_data.py quote` | 인터넷 필요 |
 | `history` | `market_data.py history` | 인터넷 필요 |

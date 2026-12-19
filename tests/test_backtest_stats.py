@@ -350,6 +350,143 @@ class TestAssessWithTrialSharpes(unittest.TestCase):
             bs.assess_r_multiples(STRONG_EDGE, trial_sharpes=[0.1, "x"])
 
 
+class TestAssessClustered(unittest.TestCase):
+    """거래를 시기별로 묶어 독립 가정을 덜어낸 검정 (`assess_clustered`)."""
+
+    PAIRS = [(1, "A"), (3, "A"), (2, "B"), (4, "B"), (0, "C"), (2, "C"), (-1, "D"), (1, "D"), (5, "E"), (3, "E"), (2, "F"), (2, "F")]
+
+    def _split(self, pairs):
+        return [p[0] for p in pairs], [p[1] for p in pairs]
+
+    def test_group_means_are_the_observations(self):
+        r, g = self._split(self.PAIRS)
+        clustered = bs.assess_clustered(r, g)
+        by_hand = bs.assess_r_multiples([2, 3, 1, 0, 4, 2])  # 묶음별 평균 R
+        for key in ("mean_r", "std_r", "sharpe_per_trade", "t_stat", "skewness", "kurtosis", "psr_vs_zero", "deflated_probability", "verdict"):
+            self.assertEqual(clustered[key], by_hand[key], key)
+        self.assertEqual((clustered["n_groups"], clustered["n_trades"]), (6, 12))
+        self.assertEqual(clustered["status"], "ok")
+
+    def test_result_does_not_depend_on_trade_order(self):
+        r, g = self._split(self.PAIRS)
+        shuffled = list(self.PAIRS)
+        random.Random(3).shuffle(shuffled)
+        self.assertEqual(bs.assess_clustered(r, g), bs.assess_clustered(*self._split(shuffled)))
+
+    def test_one_trade_per_group_equals_the_trade_level_assessment(self):
+        values = [3.0, -1.0, -1.0, 2.5, -1.0, 3.0, -1.0, -1.0, 2.0, 1.5, -1.0, 3.0]
+        clustered = bs.assess_clustered(values, [f"g{i}" for i in range(len(values))])
+        plain = bs.assess_r_multiples(values)
+        for key in ("mean_r", "sharpe_per_trade", "t_stat", "psr_vs_zero", "deflated_probability", "verdict"):
+            self.assertEqual(clustered[key], plain[key], key)
+        self.assertEqual(clustered["n_groups"], clustered["n_trades"])
+
+    def test_labels_are_normalised_to_strings(self):
+        r = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        mixed = bs.assess_clustered(r, [1, " 1 ", "1", 2, "2", 3, "3 ", 4, 4, 5])
+        plain = bs.assess_clustered(r, ["1", "1", "1", "2", "2", "3", "3", "4", "4", "5"])
+        self.assertEqual(mixed, plain)
+        self.assertEqual(mixed["n_groups"], 5)
+
+    def test_few_groups_are_insufficient_and_use_group_wording(self):
+        r = [1.0, -1.0, 2.0, 3.0, -1.0, 2.0, 1.0, -1.0, 2.0, -1.0]
+        a = bs.assess_clustered(r, ["a", "a", "a", "b", "b", "b", "c", "c", "c", "c"], n_trials=7)
+        self.assertEqual((a["status"], a["n_groups"], a["n_trades"], a["n_trials"]), ("insufficient_data", 3, 10, 7))
+        self.assertIn("묶음이 5개 미만", a["reason"])
+        flat = bs.assess_clustered([2.0] * 12, [f"g{i % 6}" for i in range(12)])
+        self.assertEqual(flat["status"], "insufficient_data")
+        self.assertIn("모든 묶음의 평균 R이 같아", flat["reason"])
+
+    def test_group_count_replaces_trade_count_in_the_cap_and_min_length(self):
+        base = [1.0, 2.0, 0.5, 1.5, 1.2, 0.8, 1.1, 0.9, 1.4, 0.6]
+        few = bs.assess_clustered(base * 2, [f"g{i}" for i in range(20)])  # 20개 묶음, 아주 일관된 이익
+        self.assertGreater(float(few["deflated_probability"]), 0.99)
+        self.assertEqual(few["verdict"], "promising")
+        self.assertTrue(any("묶음이 20개뿐" in r for r in few["reasons"]))
+        many = bs.assess_clustered(base * 4, [f"g{i}" for i in range(40)])
+        self.assertEqual(many["verdict"], "significant")
+        self.assertIn("min_groups_for_95pct", many)
+        self.assertNotIn("min_trades_for_95pct", many)
+        self.assertIsInstance(many["min_groups_for_95pct"], int)
+
+    def test_n_trials_deflates_the_clustered_probability(self):
+        # 36개 묶음, 묶음 평균이 6주기로 반복되고 묶음 안 거래는 평균 ±1·±0.5 (묶음 단위 Sharpe 0.571).
+        pattern = [1.4, 0.3, -0.6, 0.9, 0.5, -0.2]
+        r = [pattern[m % 6] + d for m in range(36) for d in (1.0, -1.0, 0.5, -0.5)]
+        g = [f"2024-{m:02d}" for m in range(36) for _ in range(4)]
+        runs = {n: bs.assess_clustered(r, g, n_trials=n) for n in (1, 16, 500)}
+        self.assertEqual(len({a["psr_vs_zero"] for a in runs.values()}), 1)  # 보정 전 확률은 같고
+        probs = [float(runs[n]["deflated_probability"]) for n in (1, 16, 500)]
+        self.assertEqual(probs, sorted(probs, reverse=True))  # 시행이 많을수록 낮아지며
+        self.assertTrue(probs[0] > 0.99 and 0.80 <= probs[1] < 0.95 and probs[2] < 0.80, probs)
+        self.assertEqual([runs[n]["verdict"] for n in (1, 16, 500)], ["significant", "promising", "no_evidence"])  # 판정이 단계적으로 내려간다
+        self.assertEqual(runs[500]["n_trials"], 500)
+        with self.assertRaises(ValueError):
+            bs.assess_clustered(r, g, n_trials=0)
+
+    def test_notes_name_the_grouping_and_its_limits(self):
+        r, g = self._split(self.PAIRS)
+        notes = " ".join(bs.assess_clustered(r, g, grouping="청산 월")["notes"])
+        self.assertIn("'청산 월'", notes)
+        self.assertIn("가중하지 않습니다", notes)
+        self.assertIn("묶음 간 독립", notes)
+        self.assertEqual(bs.assess_clustered(r, g, grouping="청산 월")["grouping"], "청산 월")
+        self.assertIn("significance_by_month", " ".join(bs.assess_r_multiples(STRONG_EDGE)["notes"]))  # 거래 단위 쪽이 이쪽을 가리킨다
+
+    def test_rejects_invalid_groups(self):
+        r = [1.0, 2.0, 3.0, 4.0, 5.0]
+        with self.assertRaisesRegex(ValueError, "길이가 같아야 합니다.*5개.*3개"):
+            bs.assess_clustered(r, ["a", "b", "c"])
+        for bad in ("abcde", None, 5, {"a": 1}, {"a", "b", "c", "d", "e"}, frozenset("abcde")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "groups는 라벨 배열"):
+                bs.assess_clustered(r, bad)
+        # 회귀: 딕셔너리·집합은 순회가 되지만 값이 아니라 키를 돌거나 순서가 없어 조용히 잘못 받아들여졌다 (r_multiples도 마찬가지).
+        for bad in ({1: "a", 2: "b", 3: "c", 4: "d", 5: "e"}, {1.0, 2.0, 3.0, 4.0, 5.0}):
+            with self.subTest(bad_r=bad), self.assertRaisesRegex(ValueError, "r_multiples는 숫자 배열"):
+                bs.assess_clustered(bad, ["a"] * 5)
+            with self.subTest(bad_r_plain=bad), self.assertRaisesRegex(ValueError, "r_multiples는 숫자 배열"):
+                bs.assess_r_multiples(bad)
+        rest = ["a", "b", "c", "d"]
+        for bad_label in ([None, *rest], [True, *rest], [["x"], *rest], ["", *rest], ["  ", *rest]):
+            with self.subTest(bad_label=bad_label), self.assertRaisesRegex(ValueError, r"groups\[0\]"):
+                bs.assess_clustered(r, bad_label)
+        with self.assertRaises(ValueError):
+            bs.assess_clustered(["x", 1, 2, 3, 4], ["a"] * 5)  # r_multiples 검증도 그대로
+
+    def test_correlated_trades_inflate_the_trade_level_test_but_not_the_clustered_one(self):
+        # 월마다 공통 충격(sd 1)이 모든 거래에 얹히고 진짜 엣지는 0인 세계. 거래들을 독립으로 보면 표준오차를 약 2.35배
+        # 과소평가해 이론상 PSR>0.95 오탐률이 명목 5%가 아니라 약 24%가 된다. 월 묶음으로 보면 5% 근처로 돌아온다.
+        rng = random.Random(5)
+        months, per_month, sims = 24, 10, 300
+        trade_level_hits = clustered_hits = 0
+        for _ in range(sims):
+            r: list[float] = []
+            g: list[str] = []
+            for m in range(months):
+                shock = rng.gauss(0, 1)
+                for _ in range(per_month):
+                    r.append(shock + rng.gauss(0, 1))
+                    g.append(f"m{m:02d}")
+            trade_level_hits += float(bs.assess_r_multiples(r)["psr_vs_zero"]) > 0.95
+            clustered_hits += float(bs.assess_clustered(r, g)["psr_vs_zero"]) > 0.95
+        self.assertGreater(trade_level_hits / sims, 0.15)  # 이론 0.24
+        self.assertLessEqual(clustered_hits / sims, 0.10)  # 명목 0.05
+
+    def test_a_real_edge_still_passes_the_clustered_test(self):
+        # 대조: 모든 달에 걸쳐 일관된 엣지(월 평균 +0.3R, 월 충격 sd 0.3)는 묶음 검정도 통과한다 — 너무 엄격해 아무것도 못 잡는 게 아니다.
+        rng = random.Random(9)
+        caught, sims = 0, 120
+        for _ in range(sims):
+            r, g = [], []
+            for m in range(36):
+                shock = rng.gauss(0, 0.3)
+                for _ in range(10):
+                    r.append(0.3 + shock + rng.gauss(0, 1))
+                    g.append(f"m{m:02d}")
+            caught += float(bs.assess_clustered(r, g)["deflated_probability"]) > 0.95
+        self.assertGreater(caught / sims, 0.80)
+
+
 class TestCli(unittest.TestCase):
     def _run(self, argv: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -366,6 +503,25 @@ class TestCli(unittest.TestCase):
         code, out, _ = self._run(["assess", "--r-multiples", json.dumps(STRONG_EDGE), "--n-trials", "500"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["verdict"], "no_evidence")
+
+    def test_groups_option_adds_the_clustered_assessment(self):
+        groups = [f"2024-{1 + i // 5:02d}" for i in range(100)]
+        code, out, _ = self._run(["assess", "--r-multiples", json.dumps(STRONG_EDGE), "--groups", json.dumps(groups), "--n-trials", "4"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["clustered"], bs.assess_clustered(STRONG_EDGE, groups, n_trials=4))
+        self.assertEqual({k: v for k, v in data.items() if k != "clustered"}, bs.assess_r_multiples(STRONG_EDGE, n_trials=4))
+
+    def test_without_groups_there_is_no_clustered_key(self):
+        _, out, _ = self._run(["assess", "--r-multiples", json.dumps(STRONG_EDGE)])
+        self.assertNotIn("clustered", json.loads(out))
+
+    def test_invalid_groups_return_one(self):
+        for groups in ("not json", '["a", "b"]', '"abc"'):
+            with self.subTest(groups=groups):
+                code, out, err = self._run(["assess", "--r-multiples", "[1, 2, 3, 4, 5]", "--groups", groups])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("오류:", err)
 
     def test_insufficient_data_is_not_a_failure(self):
         code, out, _ = self._run(["assess", "--r-multiples", "[1, -1]"])

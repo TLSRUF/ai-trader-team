@@ -20,7 +20,9 @@
 - 입력은 **거래 단위 R-멀티플**이다. 여기서 말하는 Sharpe는 `평균 R / R의 표준편차`(거래 한 건당)이며
   연환산 Sharpe와 비교할 수 없다.
 - 거래들이 서로 독립이라고 가정한다. 동시 보유·같은 장세에서 나온 거래는 상관돼 있어 실제 유효
-  표본은 더 작을 수 있다 — 즉 아래 확률은 낙관적일 수 있다.
+  표본은 더 작을 수 있다 — 즉 아래 확률은 낙관적일 수 있다. 이를 덜어내려면 `assess_clustered`로
+  거래를 시기별(예: 청산 월)로 묶어 묶음 평균 R을 한 관측으로 다시 검정한다. 표본이 묶음 수로 줄어
+  더 보수적이다. `backtest.py`는 이 결과를 `significance_by_month`로 함께 내놓는다.
 - `n_trials`는 서로 독립인 시행을 가정한 근사다. 파라미터 변형처럼 서로 상관된 시행에서는 실제
   유효 시행 수가 더 적으므로 보정이 보수적(과하게 깎는 쪽)이다.
 - 통계적 유의성은 전략이 앞으로도 통한다는 보증이 아니다 (국면 변화·체결 비용·미래 참조 편향은 보지 못한다).
@@ -30,6 +32,10 @@ CLI 사용 예:
 
     # 파라미터를 16개 조합 탐색해서 고른 결과라면
     python tools/backtest_stats.py assess --r-multiples '[...]' --n-trials 16
+
+    # 거래별 묶음 라벨(청산 월 등)을 같이 주면 묶음 단위 검정(clustered)도 함께 낸다
+    python tools/backtest_stats.py assess --r-multiples '[1, -1, 2, 3, -1, 2]' \\
+        --groups '["2024-01", "2024-01", "2024-02", "2024-02", "2024-03", "2024-03"]'
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ import math
 import statistics
 import sys
 from decimal import DecimalException
+from typing import NamedTuple
 
 from cli_utils import force_utf8_stdio
 from trading_rigor import exact
@@ -173,13 +180,32 @@ def min_track_record_length(sr: float, skew: float = 0.0, kurtosis: float = 3.0,
     return math.ceil(1 + _variance_factor(sr, skew, kurtosis) * (z / (sr - sr_benchmark)) ** 2)
 
 
+class _Unit(NamedTuple):
+    """판정 문구에 쓰는 관측 단위 — 거래 단위 검정과 묶음 단위 검정이 같은 코어를 공유한다."""
+
+    subject: str  # "거래가" / "묶음이"
+    count: str  # "건" / "개"
+    all_same: str  # "모든 거래의 R이" / "모든 묶음의 평균 R이"
+    min_key: str  # 출력 키: 필요한 최소 관측 수
+
+
+_TRADE_UNIT = _Unit("거래가", "건", "모든 거래의 R이", "min_trades_for_95pct")
+_GROUP_UNIT = _Unit("묶음이", "개", "모든 묶음의 평균 R이", "min_groups_for_95pct")
+
+
 def _fmt(value: float, digits: int = 4) -> str:
     return f"{value:.{digits}f}"
 
 
+def _require_array(values, label: str, what: str):
+    """순서가 있는 배열만 받는다. 문자열·딕셔너리·집합은 순회는 되지만 값이 아니라 키를 돌거나 순서가 없어서, 조용히 잘못된 입력을 받지 않게 막는다."""
+    if isinstance(values, (str, bytes, dict, set, frozenset)) or not hasattr(values, "__iter__"):
+        raise ValueError(f"{label}는 {what} 배열이어야 합니다.")
+    return values
+
+
 def _to_floats(values, label: str) -> list[float]:
-    if isinstance(values, (str, bytes)) or not hasattr(values, "__iter__"):
-        raise ValueError(f"{label}는 숫자 배열이어야 합니다.")
+    _require_array(values, label, "숫자")
     out: list[float] = []
     for v in values:
         d = exact(v)  # 숫자가 아니면 명확한 ValueError
@@ -218,8 +244,14 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
 
     notes = [
         "거래 단위 Sharpe입니다 (평균 R ÷ R의 표준편차) — 연환산 Sharpe와 비교할 수 없습니다.",
-        "거래들이 서로 독립이라고 가정합니다. 동시 보유·같은 장세의 거래는 상관돼 있어 실제 유효 표본은 더 작을 수 있고, 그만큼 아래 확률은 낙관적입니다.",
+        "거래들이 서로 독립이라고 가정합니다. 동시 보유·같은 장세의 거래는 상관돼 있어 실제 유효 표본은 더 작을 수 있고, 그만큼 아래 확률은 낙관적입니다. "
+        "독립 가정을 덜어낸 값은 assess_clustered(백테스트 결과의 significance_by_month)를 함께 보세요.",
     ]
+    return _assess(values, n_trials, sharpes, _TRADE_UNIT, notes)
+
+
+def _assess(values: list[float], n_trials: int, sharpes: list[float] | None, unit: _Unit, notes: list[str]) -> dict:
+    """검증된 관측값 배열을 판정하는 코어. `notes`에는 단위별 설명을 담아 오고, 시행 수 관련 설명은 여기서 덧붙인다."""
     if n_trials == 1:
         notes.append(
             "n_trials=1은 파라미터를 이 데이터를 보기 전에 정했다는 가정입니다. 파라미터를 탐색·튜닝했다면 시도한 조합 수를 n_trials로 넘기세요."
@@ -236,7 +268,7 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
             "status": "insufficient_data",
             "n_trades": n,
             "n_trials": n_trials,
-            "reason": f"거래가 {MIN_TRADES}건 미만이라 통계량을 계산하지 않습니다.",
+            "reason": f"{unit.subject} {MIN_TRADES}{unit.count} 미만이라 통계량을 계산하지 않습니다.",
             "notes": notes,
         }
     try:
@@ -246,7 +278,7 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
             "status": "insufficient_data",
             "n_trades": n,
             "n_trials": n_trials,
-            "reason": "모든 거래의 R이 같아 분산이 0이라 통계량을 계산할 수 없습니다.",
+            "reason": f"{unit.all_same} 같아 분산이 0이라 통계량을 계산할 수 없습니다.",
             "notes": notes,
         }
 
@@ -287,7 +319,7 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
         reasons.append(f"우연이 아닐 확률 {_fmt(dsr * 100, 1)}%는 {SIGNIFICANT_PROB * 100:.0f}%에 못 미칩니다.")
     elif n < ENOUGH_TRADES:
         verdict = "promising"
-        reasons.append(f"확률은 높지만 거래가 {n}건뿐이라(권장 {ENOUGH_TRADES}건 이상) '유의'로 올리지 않습니다.")
+        reasons.append(f"확률은 높지만 {unit.subject} {n}{unit.count}뿐이라(권장 {ENOUGH_TRADES}{unit.count} 이상) '유의'로 올리지 않습니다.")
     else:
         verdict = "significant"
         reasons.append(f"우연이 아닐 확률이 {_fmt(dsr * 100, 1)}%입니다.")
@@ -308,12 +340,67 @@ def assess_r_multiples(r_multiples, n_trials: int = 1, trial_sharpes=None) -> di
         "benchmark_sharpe": _fmt(benchmark, 3),
         "psr_vs_zero": _fmt(psr0),
         "deflated_probability": _fmt(dsr),
-        "min_trades_for_95pct": min_trades,
+        unit.min_key: min_trades,
         "verdict": verdict,
         "verdict_label": _VERDICT_LABELS[verdict],
         "reasons": reasons,
         "notes": notes,
     }
+
+
+def _clean_groups(groups, n_expected: int) -> list[str]:
+    _require_array(groups, "groups", "라벨")
+    labels: list[str] = []
+    for i, g in enumerate(groups):
+        if isinstance(g, bool) or g is None or isinstance(g, (list, dict)):
+            raise ValueError(f"groups[{i}]는 문자열 또는 숫자 라벨이어야 합니다.")
+        label = str(g).strip()
+        if not label:
+            raise ValueError(f"groups[{i}]가 비어 있습니다.")
+        labels.append(label)
+    if len(labels) != n_expected:
+        raise ValueError(f"groups는 r_multiples와 길이가 같아야 합니다 (r_multiples {n_expected}개, groups {len(labels)}개).")
+    return labels
+
+
+def assess_clustered(r_multiples, groups, n_trials: int = 1, grouping: str = "묶음") -> dict:
+    """거래를 시기별 묶음으로 묶어 묶음 평균 R을 한 관측으로 보고 판정한다 — 거래 독립 가정을 덜어낸 검정.
+
+    같은 달에 여러 종목이 함께 오른 거래들은 독립이 아니라서 `assess_r_multiples`의 확률은 낙관적일 수
+    있다. 묶음 평균을 한 관측으로 보면 묶음 안의 상관이 흡수되는 대신 표본이 묶음 수로 줄고(보수적),
+    묶음 간 독립만 가정한다. 묶음 평균은 묶음별 거래 수로 가중하지 않는다.
+
+    Args:
+        r_multiples: 거래별 R-멀티플.
+        groups: 거래마다 하나씩, 같은 길이의 묶음 라벨 (예: 청산 월 `"2024-03"`).
+        n_trials: `assess_r_multiples`와 같다.
+        grouping: 묶음 기준 이름 (결과·설명에만 쓰인다).
+
+    Returns:
+        `assess_r_multiples`와 같은 구조이되, 판정 대상이 묶음 평균이다: `n_trades`는 전체 거래 수,
+        `n_groups`는 묶음 수, `mean_r`·`sharpe_per_trade` 등은 묶음 평균 R 기준이고, 필요한 최소 관측
+        수는 `min_groups_for_95pct`다. 묶음이 `MIN_TRADES` 미만이면 `status: "insufficient_data"`.
+    """
+    values = _to_floats(r_multiples, "r_multiples")
+    labels = _clean_groups(groups, len(values))
+    validate_n_trials(n_trials)
+
+    by_group: dict[str, list[float]] = {}
+    for label, value in zip(labels, values, strict=True):
+        by_group.setdefault(label, []).append(value)
+    keys = sorted(by_group)
+    group_means = [math.fsum(by_group[k]) / len(by_group[k]) for k in keys]
+
+    notes = [
+        "묶음 단위 Sharpe입니다 (묶음 평균 R의 평균 ÷ 표준편차) — 거래 단위·연환산 Sharpe와 비교할 수 없습니다.",
+        f"거래를 '{grouping}'별로 묶어 묶음 평균 R을 한 관측으로 봅니다. 같은 시기에 함께 움직인 거래의 상관을 흡수해 거래 단위 검정보다 보수적이지만, "
+        "표본이 묶음 수로 줄고 묶음 간 독립(시기 간 자기상관 없음)은 여전히 가정하며, 묶음 평균은 묶음별 거래 수로 가중하지 않습니다.",
+    ]
+    result = _assess(group_means, n_trials, None, _GROUP_UNIT, notes)
+    result["grouping"] = grouping
+    result["n_groups"] = len(keys)
+    result["n_trades"] = len(values)
+    return result
 
 
 def _print_json(data) -> None:
@@ -329,12 +416,21 @@ def main(argv: list[str] | None = None) -> int:
     p_assess = sub.add_parser("assess", help="거래별 R-멀티플로 성과가 우연이 아닌지 판정한다")
     p_assess.add_argument("--r-multiples", required=True, type=str, help="JSON 숫자 배열, 예: '[1.5, -1, 3, -1, 0.4]'")
     p_assess.add_argument("--n-trials", type=int, default=1, help="이 결과를 고르기까지 탐색한 파라미터 조합/전략 수, 기본 1")
+    p_assess.add_argument(
+        "--groups",
+        type=str,
+        default=None,
+        help="거래별 묶음 라벨 JSON 배열(--r-multiples와 같은 길이, 예: 청산 월 '[\"2024-01\", ...]'). 주면 묶음 단위 검정을 `clustered`로 함께 낸다",
+    )
 
     args = parser.parse_args(argv)
 
     try:
         if args.command == "assess":
-            result = assess_r_multiples(json.loads(args.r_multiples), n_trials=args.n_trials)
+            r_multiples = json.loads(args.r_multiples)
+            result = assess_r_multiples(r_multiples, n_trials=args.n_trials)
+            if args.groups is not None:
+                result["clustered"] = assess_clustered(r_multiples, json.loads(args.groups), n_trials=args.n_trials)
         else:  # pragma: no cover - argparse가 이미 검증함
             parser.error(f"알 수 없는 커맨드: {args.command}")
             return 2

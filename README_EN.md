@@ -122,7 +122,11 @@ for full methodology, data sources, and limitations.
 
 **We also tested whether these results could be luck** (`reports/2026-12-18-backtest-significance.md`,
 written in Korean). The 2023–2025 profits are not explained by chance even if the parameters were
-picked from thousands of combinations. But 2022 — the one year not used for tuning — only shows
+picked from thousands of combinations (a test that treats trades as independent). Grouping trades by
+month to account for same-month co-movement keeps that conclusion up to roughly a hundred combinations,
+but assuming thousands, the verdict depends on where the sample is cut. The table above runs each year
+separately — starting flat on January 1 and closing any open position at the last close of December —
+so a continuous run over the same three years gives different numbers. But 2022 — the one year not used for tuning — only shows
 "lost less than the index"; there is no statistical evidence of a positive expectancy per trade, so
 the claim that the strategy works in bear markets is weakly supported.
 

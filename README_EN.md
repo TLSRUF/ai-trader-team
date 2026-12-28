@@ -115,10 +115,17 @@ results and do not guarantee future returns.
 | 2023 | **+96.86%** | +24.73% |
 | 2024 | **+94.94%** | +24.01% |
 | 2025 | **+54.92%** | +16.65% |
+| 2026 (through 12/28)† | **+2.2%** | +7.86% |
 
-Even in the 2022 bear market, the strategy's drawdown was about half the index's, and it clearly
-outperforms the S&P 500 in each of the other three years. See `reports/2026-08-26-performance-vs-sp500.md`
-for full methodology, data sources, and limitations.
+† 2026 is a year not used for parameter tuning (a holdout) and the figure is before year-end. Running
+the same year continuing from the previous year's open positions gives +12.6%, ahead of the index, so
+the sign versus the index depends on how it is computed. Either way it was indistinguishable from
+chance (`reports/2026-12-29-holdout-2026.md`, written in Korean).
+
+In the 2022 bear market the strategy's drawdown was about half the index's, and in the three years
+used for tuning (2023–2025) it clearly outperforms the S&P 500. **But that edge did not reproduce in
+2026, a year not used for tuning.** See `reports/2026-08-26-performance-vs-sp500.md` for full
+methodology, data sources, and limitations.
 
 **We also tested whether these results could be luck** (`reports/2026-12-18-backtest-significance.md`,
 written in Korean). The 2023–2025 profits are not explained by chance even if the parameters were
@@ -126,9 +133,11 @@ picked from thousands of combinations (a test that treats trades as independent)
 month to account for same-month co-movement keeps that conclusion up to roughly a hundred combinations,
 but assuming thousands, the verdict depends on where the sample is cut. The table above runs each year
 separately — starting flat on January 1 and closing any open position at the last close of December —
-so a continuous run over the same three years gives different numbers. But 2022 — the one year not used for tuning — only shows
-"lost less than the index"; there is no statistical evidence of a positive expectancy per trade, so
-the claim that the strategy works in bear markets is weakly supported.
+so a continuous run over the same three years gives different numbers. But **neither of the two years
+not used for tuning (2022 and 2026) shows statistical evidence of a positive expectancy per trade.**
+2022 only shows "lost less than the index", and the 95% confidence interval of the 2026 mean R excludes
+the average of the earlier three years. The claim that the strategy works outside the tuning period, or
+in bear and sideways markets, is weakly supported.
 
 ## Sample output
 

@@ -31,6 +31,7 @@
 | [`tuning-log.md`](tuning-log.md) | 백테스트 파라미터 튜닝의 데이터별 누적 시행 수 장부 — 다중검정 보정(`n_trials`)의 입력. `backtest.py sweep`의 `record` 줄을 옮겨 적는다 |
 | [`2026-12-18-backtest-significance.md`](2026-12-18-backtest-significance.md) | 성과표가 우연이 아닌지 따진 결과(Probabilistic·Deflated Sharpe, 월 단위 묶음 검정 포함) — 2022년은 우연과 구분되지 않는다는 불리한 결과 포함 (실제 데이터) |
 | [`2026-12-29-holdout-2026.md`](2026-12-29-holdout-2026.md) | 튜닝에 쓰이지 않은 2026년에 기본값을 고정해 돌린 홀드아웃 검증 — 우연과 구분되지 않았고 지수 대비 부호는 계산 방식에 따라 갈린다는 불리한 결과 포함 (실제 데이터, 연말 전 수치) |
+| [`2026-12-29-bear-markets.md`](2026-12-29-bear-markets.md) | 2022년 이전 하락장 17곳 검토와 지수 레짐 필터 검증 — 기본 전략은 하락장에서 약하고, 단순 필터 3종은 사전에 정한 채택 규칙을 통과하지 못한 부정적 결과 포함 (실제 데이터) |
 | [`2026-08-23-screen.md`](2026-08-23-screen.md) | `/screen` 실제 실행 결과 |
 | [`2026-08-23-AVGO-trade-team.md`](2026-08-23-AVGO-trade-team.md) | `/trade-team AVGO` 실제 실행 결과 |
 | [`2026-08-23-PLTR-trade-team.md`](2026-08-23-PLTR-trade-team.md) | `/trade-team PLTR` 실제 실행 결과 |

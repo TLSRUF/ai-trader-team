@@ -137,7 +137,9 @@ so a continuous run over the same three years gives different numbers. But **nei
 not used for tuning (2022 and 2026) shows statistical evidence of a positive expectancy per trade.**
 2022 only shows "lost less than the index", and the 95% confidence interval of the 2026 mean R excludes
 the average of the earlier three years. The claim that the strategy works outside the tuning period, or
-in bear and sideways markets, is weakly supported.
+in bear and sideways markets, is weakly supported. Across all 17 S&P 500 bear markets since 1987 the
+default strategy lost money in 13 of them on the 10 stocks, and simple filters such as the index's
+200-day average did not fix that (`reports/2026-12-29-bear-markets.md`, written in Korean).
 
 ## Sample output
 

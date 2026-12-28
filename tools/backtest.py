@@ -41,6 +41,7 @@ import argparse
 import json
 import statistics
 import sys
+from datetime import date as _date
 from decimal import Decimal, DecimalException
 
 import backtest_stats
@@ -63,6 +64,7 @@ def simulate_trend_strategy(
     target_r_multiple="2",
     max_hold_days=60,
     friction_pct="0",
+    entry_allowed=None,
 ) -> list[dict]:
     """SMA 상향 돌파 진입 + 고정% 손절 + 고정 R:R 목표가 전략을 단일 티커에 시뮬레이션한다.
 
@@ -77,6 +79,11 @@ def simulate_trend_strategy(
             하위 호환). 실제 체결에서는 특히 손절가가 갭으로 뚫리는 경우 등 이론값보다
             불리하게 체결되므로, 현실적인 수치(예: 0.1)를 넣으면 모든 거래의 R-멀티플에서
             이 비용만큼 차감해 더 보수적인(현실적인) 결과를 얻을 수 있다.
+        entry_allowed: `(index, date) -> bool` 콜러블. 진입 신호(SMA 상향 돌파)가 났을 때만 호출되고,
+            False를 돌려주면 그 신호를 건너뛴다 — 건너뛴 만큼 이후 신호가 달라지므로 거래 목록을
+            사후에 거르는 것과 결과가 다르다. `index`는 넘긴 `closes` 안의 위치다. 기본 None은
+            항상 허용(기존 동작과 완전히 같음). 포워드 테스트의 시작일 지정(`run --entry-start`)이나
+            시장 레짐 필터 연구에 쓴다.
 
     Returns:
         거래 리스트. 각 항목: entry_date, exit_date, entry, exit, r_multiple, reason
@@ -101,6 +108,8 @@ def simulate_trend_strategy(
 
     if sma_window < 1:
         raise ValueError("sma_window는 1 이상이어야 합니다.")
+    if entry_allowed is not None and not callable(entry_allowed):
+        raise TypeError("entry_allowed는 (index, date) -> bool 콜러블이거나 None이어야 합니다.")
     if len(closes) < sma_window + 2:
         return []  # 이동평균을 계산할 데이터가 부족하면 거래 없음
 
@@ -123,7 +132,11 @@ def simulate_trend_strategy(
         if not in_position:
             sma_today = sma_at(i)
             sma_yesterday = sma_at(i - 1)
-            if prices[i - 1] <= sma_yesterday and prices[i] > sma_today:
+            if (
+                prices[i - 1] <= sma_yesterday
+                and prices[i] > sma_today
+                and (entry_allowed is None or entry_allowed(i, dates[i]))
+            ):
                 in_position = True
                 entry_price = prices[i]
                 entry_date = dates[i]
@@ -434,8 +447,6 @@ def walk_forward(
         windows(윈도우별 선택 파라미터·in/out-of-sample 성과), overall_out_of_sample
         (모든 윈도우의 out-of-sample 거래만 이어붙인 전체 성과).
     """
-    from datetime import date as _date
-
     window_months = int(window_months)
     step_months = int(step_months)
     if window_months < 1:
@@ -530,6 +541,25 @@ def _require_tickers(tickers) -> list[str]:
     return tickers
 
 
+def _require_iso_date(value, name: str) -> _date:
+    """`YYYY-MM-DD` 문자열을 date로 바꾼다. 다른 형식(`20260101` 등)은 받지 않는다."""
+    if not isinstance(value, str) or len(value) != 10:
+        raise ValueError(f"{name}는 YYYY-MM-DD 형식의 문자열이어야 합니다: {value!r}")
+    try:
+        return _date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{name}는 YYYY-MM-DD 형식의 올바른 날짜여야 합니다: {value!r}") from exc
+
+
+def _entry_on_or_after(entry_start: str):
+    """`entry_start`(YYYY-MM-DD) 이후 날짜에서만 True인 `entry_allowed` 콜러블. ISO 날짜는 사전순이 시간순이다."""
+
+    def allowed(_index, day):
+        return day >= entry_start
+
+    return allowed
+
+
 def run_backtest(
     tickers: list[str],
     start: str,
@@ -542,6 +572,7 @@ def run_backtest(
     friction_pct="0",
     max_heat_pct=None,
     n_trials=1,
+    entry_start=None,
 ) -> dict:
     """티커별 시세를 조회해 추세추종 백테스트를 실행하고 하나의 계좌 단위로 집계한다.
 
@@ -554,9 +585,19 @@ def run_backtest(
     Args:
         n_trials: 이 파라미터를 고르기까지 탐색한 조합 수. 1이면 파라미터를 이 데이터를 보기 전에
             정했다는 가정이다 — 튜닝했다면 시도한 수를 넘겨야 `significance`가 부풀려지지 않는다.
+        entry_start: `YYYY-MM-DD`. 지정하면 이 날짜(포함) 이후의 종가에서만 신규 진입한다. 시세는 `start`부터
+            받으므로 이동평균 준비에는 `start`~`entry_start` 구간을 쓰고, 그 구간에서는 진입하지 않는다 —
+            시작일에 빈손으로 출발해야 하는 포워드 테스트용이다 (`start`를 시작일에 맞추면 첫
+            `sma_window+1`거래일이 진입 불가가 된다). `start` 이상 `end` 미만이어야 한다. 기본 None은 제한 없음.
     """
     backtest_stats.validate_n_trials(n_trials)  # 시세 조회 전에 걸러낸다
     tickers = _require_tickers(tickers)
+    entry_allowed = None
+    if entry_start is not None:
+        entry_start_d = _require_iso_date(entry_start, "entry_start")
+        if not _require_iso_date(start, "start") <= entry_start_d < _require_iso_date(end, "end"):
+            raise ValueError(f"entry_start는 start 이상, end 미만이어야 합니다: {start} <= {entry_start} < {end}")
+        entry_allowed = _entry_on_or_after(entry_start)
     trades_by_ticker = {}
     for ticker in tickers:
         closes = market_data.get_history(ticker, start, end)
@@ -567,6 +608,7 @@ def run_backtest(
             target_r_multiple=target_r_multiple,
             max_hold_days=max_hold_days,
             friction_pct=friction_pct,
+            entry_allowed=entry_allowed,
         )
     result = aggregate_results(trades_by_ticker, risk_pct_per_trade, max_heat_pct)
     trades = result.pop("trades")  # 긴 거래 목록은 출력 맨 끝에 두려고 잠시 뺐다가 다시 붙인다
@@ -794,6 +836,13 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="이 파라미터를 고르기까지 탐색한 조합 수, 기본 1. 튜닝했다면 시도한 수를 넣어야 significance(다중검정 보정)가 의미 있다",
     )
+    p_run.add_argument(
+        "--entry-start",
+        type=str,
+        default=None,
+        help="이 날짜(YYYY-MM-DD, 포함) 이후에만 신규 진입한다. --start부터의 시세는 이동평균 준비에만 쓴다 "
+        "(시작일에 빈손으로 출발하는 포워드 테스트용). --start 이상 --end 미만이어야 한다. 기본: 제한 없음",
+    )
 
     p_wf = sub.add_parser(
         "walk-forward", help="롤링 윈도우로 in-sample에서 파라미터를 고르고 out-of-sample에 적용해 검증한다"
@@ -868,6 +917,7 @@ def main(argv: list[str] | None = None) -> int:
                 friction_pct=args.friction_pct,
                 max_heat_pct=args.max_heat_pct,
                 n_trials=args.n_trials,
+                entry_start=args.entry_start,
             )
         elif args.command == "walk-forward":
             tickers = json.loads(args.tickers) if args.tickers else [args.ticker]

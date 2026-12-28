@@ -84,6 +84,11 @@ python tools/backtest.py sweep --tickers '["AAPL", "MSFT", "NVDA"]' \
 python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
     --start 2024-01-01 --end 2025-01-01 --max-heat-pct 6
 
+# 포워드 테스트 시작일 지정 — 시세는 --start부터 받아 이동평균 준비에만 쓰고,
+# 신규 진입은 --entry-start(포함) 이후 종가에서만 한다 (그날 빈손으로 출발)
+python tools/backtest.py run --tickers '["AAPL", "MSFT", "NVDA"]' \
+    --start 2026-10-01 --end 2027-01-01 --entry-start 2026-12-30 --friction-pct 0.1
+
 # 워크포워드 검증 — in-sample 구간에서만 파라미터를 고르고 그 결과를
 # 한 번도 보지 않은 다음 out-of-sample 구간에 적용해 과최적화 여부를 확인
 python tools/backtest.py walk-forward --tickers '["AAPL", "MSFT", "NVDA"]' \
@@ -91,6 +96,8 @@ python tools/backtest.py walk-forward --tickers '["AAPL", "MSFT", "NVDA"]' \
 ```
 
 `backtest.py`는 이동평균(기본 10일) 상향 돌파를 진입 신호로, 고정 손절%(기본 3%)와 고정 목표 R-멀티플(기본 3R)을 청산 규칙으로 쓰는 기계적 전략을 시뮬레이션합니다. 여러 티커를 바스켓으로 넘기면 모든 거래를 청산일 순으로 합쳐 거래당 계좌 리스크%(기본 1%)만큼 복리로 누적한 총수익률을 계산합니다. 기본 파라미터는 2023~2025년·10/20종목 두 유니버스에서 교차 검증된 튜닝값입니다 (`reports/2026-08-23-backtest-comparison.md` 참고). `--friction-pct`로 수수료·슬리피지 근사치를 반영하면 더 보수적인 결과를 얻을 수 있습니다 (기본 0=무마찰).
+
+`--entry-start YYYY-MM-DD`는 `run`에서 그 날짜(포함) 이후의 종가에서만 신규 진입하게 합니다. `--start`부터의 시세는 이동평균 준비에만 쓰므로, `--start`를 시작일에 맞췄을 때 첫 `sma_window+1`거래일이 진입 불가가 되는 문제 없이 시작일에 빈손으로 출발한 결과를 얻습니다 — 포워드 테스트용입니다. `--start` 이상 `--end` 미만이어야 하고, 아니면 시세를 받기 전에 오류를 냅니다. 라이브러리로는 `simulate_trend_strategy(..., entry_allowed=콜러블)`이 같은 일을 일반화한 훅입니다(`(인덱스, 날짜) -> bool`, 진입 신호가 났을 때만 호출되며 False면 그 신호를 건너뜁니다. 건너뛰면 이후 신호가 달라지므로 거래 목록을 사후에 거르는 것과 결과가 다릅니다). MCP `backtest_run`과 `walk-forward`·`sweep`에는 노출하지 않았습니다.
 
 `--max-heat-pct`를 `run`/`walk-forward` 양쪽에 넘기면 `trading_rigor.py portfolio-heat`와 같은 개념으로 동시 보유 포지션의 자본 제약을 반영합니다 — 신규 진입 시점에 이미 열려 있는 포지션들의 리스크% 합이 한도를 넘으면 그 신호를 스킵합니다(`skipped_for_heat_limit`로 몇 건이 스킵됐는지 반환). 종목 수가 적어 동시 신호가 애초에 겹치지 않으면 한도를 걸어도 결과가 바뀌지 않을 수 있습니다.
 

@@ -135,6 +135,53 @@ class TestSimulateTrendStrategy(unittest.TestCase):
         with self.assertRaises(ValueError):
             simulate_trend_strategy(_closes([100] * 30), sma_window=20, friction_pct="-1")
 
+    # --- entry_allowed: 진입 신호를 건너뛰는 훅 ---
+
+    @staticmethod
+    def _wavy_prices():
+        return _closes([100 + (i % 20) * 0.5 + i * 0.05 for i in range(200)])
+
+    def test_entry_allowed_always_true_equals_default(self):
+        closes = self._wavy_prices()
+        default = simulate_trend_strategy(closes, sma_window=10)
+        self.assertGreater(len(default), 1)  # 비교가 공허하지 않도록 거래가 실제로 있어야 한다
+        self.assertEqual(simulate_trend_strategy(closes, sma_window=10, entry_allowed=lambda i, d: True), default)
+
+    def test_entry_allowed_always_false_blocks_every_entry(self):
+        closes = self._wavy_prices()
+        self.assertEqual(simulate_trend_strategy(closes, sma_window=10, entry_allowed=lambda i, d: False), [])
+
+    def test_entry_allowed_is_called_only_on_signals_with_index_and_date(self):
+        # sma_window=3: 10이 4일 이어진 뒤 11로 상향 돌파 → 신호는 인덱스 4에서 한 번뿐이다
+        closes = _closes([10, 10, 10, 10, 11, 11.2, 11.3])
+        calls = []
+
+        def record(index, day):
+            calls.append((index, day))
+            return True
+
+        simulate_trend_strategy(closes, sma_window=3, stop_pct="3", target_r_multiple="3", entry_allowed=record)
+        self.assertEqual(calls, [(4, closes[4]["date"])])
+
+    def test_skipping_a_signal_changes_which_later_signal_is_taken(self):
+        # 손으로 계산한 경로 (sma_window=3, 손절 3%, 목표 3R, 목표가는 목표가에서 체결):
+        #  - 인덱스 4(11)에서 첫 신호: 위험 0.33, 목표 11.99. 인덱스 7의 두 번째 신호는 보유 중이라 무시되고
+        #    인덱스 9(12.5)에서 목표 도달 → 진입일 = 인덱스 4
+        #  - 첫 신호를 막으면 인덱스 7(11.4)의 신호를 탄다: 위험 0.342, 목표 11.4+1.026=12.426,
+        #    인덱스 9(12.5)에서 도달 → 진입일 = 인덱스 7
+        # 거래 목록에서 첫 거래만 지우면 빈 목록이 되지만, 훅은 다음 신호를 거래로 바꾼다.
+        closes = _closes([10, 10, 10, 10, 11, 11.2, 10.7, 11.4, 11.6, 12.5])
+        kw = dict(sma_window=3, stop_pct="3", target_r_multiple="3")
+        unblocked = simulate_trend_strategy(closes, **kw)
+        blocked = simulate_trend_strategy(closes, entry_allowed=lambda i, d: i != 4, **kw)
+        self.assertEqual([(t["entry_date"], t["reason"], t["r_multiple"]) for t in unblocked], [(closes[4]["date"], "target", "3.00")])
+        self.assertEqual([(t["entry_date"], t["reason"], t["r_multiple"]) for t in blocked], [(closes[7]["date"], "target", "3.00")])
+
+    def test_entry_allowed_must_be_callable_or_none(self):
+        for bad in ("2024-01-01", 5, ["2024-01-01"]):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                simulate_trend_strategy(_closes([100] * 30), sma_window=3, entry_allowed=bad)
+
 
 class TestAggregateResults(unittest.TestCase):
     def test_compounds_across_tickers_by_exit_date(self):
@@ -351,6 +398,64 @@ class TestRunBacktestAndRunWalkForward(unittest.TestCase):
             code = backtest.main(["run", "--tickers", '"AAPL"', "--start", "2024-01-01", "--end", "2024-06-01"])
         self.assertEqual(code, 1)
         self.assertIn("티커 문자열 배열", stderr.getvalue())
+
+    # --- entry_start: 시작일에 빈손으로 출발하는 포워드 테스트용 ---
+
+    @staticmethod
+    def _wavy():
+        return _closes([100 + (i % 20) * 0.5 + i * 0.05 for i in range(200)])
+
+    def test_entry_start_blocks_earlier_entries_and_still_fetches_from_start(self):
+        closes = self._wavy()
+        first, cut = closes[0]["date"], closes[100]["date"]
+        with patch("backtest.market_data.get_history", return_value=closes) as mock_history:
+            full = backtest.run_backtest(["AAA"], first, "2024-08-01")
+            late = backtest.run_backtest(["AAA"], first, "2024-08-01", entry_start=cut)
+        self.assertTrue(any(t["entry_date"] < cut for t in full["trades"]))  # 막을 대상이 실제로 있었다
+        self.assertGreater(len(late["trades"]), 0)
+        self.assertTrue(all(t["entry_date"] >= cut for t in late["trades"]))
+        manual = simulate_trend_strategy(closes, "10", "3", "3", "120", "0", entry_allowed=lambda i, d: d >= cut)
+        key = lambda t: (t["entry_date"], t["exit_date"], t["r_multiple"])  # noqa: E731
+        self.assertEqual(sorted(map(key, late["trades"])), sorted(map(key, manual)))
+        # 시세 조회 범위는 그대로다 — entry_start 이전 구간은 이동평균 준비에 쓴다
+        self.assertEqual(mock_history.call_args_list[-1].args, ("AAA", first, "2024-08-01"))
+
+    def test_entry_start_equal_to_start_changes_nothing(self):
+        closes = self._wavy()
+        first = closes[0]["date"]
+        with patch("backtest.market_data.get_history", return_value=closes):
+            full = backtest.run_backtest(["AAA"], first, "2024-08-01")
+            same = backtest.run_backtest(["AAA"], first, "2024-08-01", entry_start=first)
+        self.assertEqual(same, full)
+
+    def test_entry_start_is_validated_before_fetching(self):
+        bad_values = ("2023-12-31", "2024-08-01", "2024-09-01", "20240301", "2024-13-01", "2024-3-1", "", 20240301)
+        with patch("backtest.market_data.get_history") as mock_history:
+            for bad in bad_values:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backtest.run_backtest(["AAA"], "2024-01-01", "2024-08-01", entry_start=bad)
+        mock_history.assert_not_called()
+
+    def test_cli_entry_start_is_passed_through(self):
+        closes = self._wavy()
+        first, cut = closes[0]["date"], closes[100]["date"]
+        out = io.StringIO()
+        with patch("backtest.market_data.get_history", return_value=closes), contextlib.redirect_stdout(out):
+            code = backtest.main(["run", "--ticker", "AAA", "--start", first, "--end", "2024-08-01", "--entry-start", cut])
+        self.assertEqual(code, 0)
+        trades = json.loads(out.getvalue())["trades"]
+        self.assertGreater(len(trades), 0)
+        self.assertTrue(all(t["entry_date"] >= cut for t in trades))
+
+    def test_cli_entry_start_out_of_range_is_a_clean_error(self):
+        stderr = io.StringIO()
+        with patch("backtest.market_data.get_history") as mock_history, contextlib.redirect_stderr(stderr):
+            code = backtest.main(
+                ["run", "--ticker", "AAA", "--start", "2024-01-01", "--end", "2024-08-01", "--entry-start", "2024-09-01"]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("entry_start", stderr.getvalue())
+        mock_history.assert_not_called()
 
 
 def _wavy_closes(n_days: int, start_date: str = "2022-01-01") -> list[dict]:
